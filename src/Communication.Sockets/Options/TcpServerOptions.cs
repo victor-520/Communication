@@ -1,0 +1,75 @@
+using System;
+using System.Net;
+
+namespace Communication.Sockets;
+
+/// <summary>
+/// TCP 服务端的不可变配置
+/// </summary>
+public sealed class TcpServerOptions
+{
+    #region Field
+    /// <summary>
+    /// 构造时保存的地址快照
+    /// </summary>
+    private readonly IPEndPoint _address;
+    #endregion
+
+
+    #region Prop
+    /// <summary>
+    /// 本地绑定地址，端口零表示自动分配，每次返回副本
+    /// </summary>
+    public IPEndPoint LocalEndPoint => Guard.Copy(_address, nameof(LocalEndPoint));
+
+    /// <summary>
+    /// 各发送通道的队列策略，省略时使用默认策略
+    /// </summary>
+    public QueueOptions Queue { get; }
+
+    /// <summary>
+    /// 最大同时活动会话数，须为正数，默认 100
+    /// </summary>
+    public int MaxSessions { get; }
+
+    /// <summary>
+    /// 每个新会话须创建独立解码器，省略时按字节块通知
+    /// </summary>
+    public Func<IFrameDecoder>? DecoderFactory { get; }
+
+    /// <summary>
+    /// 每会话待解析缓存上限，单位为字节，须为正数，默认 1 MiB
+    /// </summary>
+    public int MaxBufferedBytes { get; }
+    #endregion
+
+
+    #region Ctor
+    /// <summary>
+    /// 创建TCP 服务端配置
+    /// </summary>
+    /// <param name="localEndPoint">本地绑定地址，端口零表示自动分配</param>
+    /// <param name="queue">各发送通道的队列策略，省略时使用默认策略</param>
+    /// <param name="maxSessions">最大同时活动会话数，须为正数，默认 100</param>
+    /// <param name="decoderFactory">每个新会话须创建独立解码器，省略时按字节块通知</param>
+    /// <param name="maxBufferedBytes">每会话待解析缓存上限，单位为字节，须为正数，默认 1 MiB</param>
+    public TcpServerOptions(
+        IPEndPoint localEndPoint,
+        QueueOptions? queue = null,
+        int maxSessions = 100,
+        Func<IFrameDecoder>? decoderFactory = null,
+        int maxBufferedBytes = 1024 * 1024
+    )
+    {
+        _address = Guard.Copy(localEndPoint, nameof(localEndPoint), false);
+        Queue = queue ?? new QueueOptions();
+        if (maxSessions <= 0)
+            throw new ArgumentOutOfRangeException(nameof(maxSessions));
+        MaxSessions = maxSessions;
+        DecoderFactory = decoderFactory;
+        if (maxBufferedBytes <= 0)
+            throw new ArgumentOutOfRangeException(nameof(maxBufferedBytes));
+        MaxBufferedBytes = maxBufferedBytes;
+    }
+    #endregion
+}
