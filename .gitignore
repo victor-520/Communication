@@ -7,3 +7,12 @@ obj/
 *.snupkg
 TestResults/
 artifacts/
+.env
+.env.*
+*.pfx
+*.p12
+*.key
+*.pem
+*.log
+*.binlog
+NuGet.Config.local

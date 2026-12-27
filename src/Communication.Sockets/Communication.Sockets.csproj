@@ -5,13 +5,31 @@
     <RootNamespace>Communication.Sockets</RootNamespace>
     <PackageId>Communication.Sockets</PackageId>
     <Version>1.0.0</Version>
-    <Authors>Communication contributors</Authors>
-    <Description>Framework-independent TCP client and communication contracts for .NET.</Description>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <Authors>victor</Authors>
+    <Description>TCP client, multi-session TCP server and UDP endpoints for .NET Framework 4.7.2 and .NET 8, with framing, request matching, reconnect and heartbeat support.</Description>
+    <PackageTags>tcp;udp;sockets;framing;reconnect;heartbeat</PackageTags>
+    <RepositoryUrl>https://github.com/victor-520/Communication</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageProjectUrl>$(RepositoryUrl)</PackageProjectUrl>
+    <PackageReleaseNotes>私有分发，保留所有权利。功能和限制见仓库 CHANGELOG.md。</PackageReleaseNotes>
+    <DebugType>portable</DebugType>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(PackageBuild)' == 'true'">
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <EnableSourceLink>false</EnableSourceLink>
+    <PathMap>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../'))=/_/</PathMap>
+  </PropertyGroup>
+  <PropertyGroup>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <PackageLicenseFile>LICENSE</PackageLicenseFile>
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
   <ItemGroup>
-    <InternalsVisibleTo Include="Communication.Sockets.Loopback" />
+    <InternalsVisibleTo Include="Communication.Sockets.Loopback" Condition="'$(PackageBuild)' != 'true'" />
+    <None Include="../../LICENSE" Pack="true" PackagePath="/" />
     <None Include="../../README.md" Pack="true" PackagePath="/" />
   </ItemGroup>
 </Project>

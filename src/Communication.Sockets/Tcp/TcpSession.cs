@@ -164,6 +164,11 @@ public sealed class TcpSession : ITcpSession, IDisposable
     /// <param name="cancellationToken">本次请求的取消令牌</param>
     /// <param name="correlationId">有关联策略时必须提供唯一流水号</param>
     /// <returns>成功匹配的响应快照</returns>
+    /// <exception cref="ArgumentException">请求数据为空、匹配器为空、期限无效或流水号与关联策略不符</exception>
+    /// <exception cref="InvalidOperationException">请求容量已满或流水号正在使用</exception>
+    /// <exception cref="OperationCanceledException">调用方取消请求</exception>
+    /// <exception cref="TimeoutException">请求超过总期限</exception>
+    /// <exception cref="CommunicationException">会话中断或请求未完整提交</exception>
     public Task<DataReceivedEventArgs> RequestAsync(
         byte[] data,
         Func<DataReceivedEventArgs, bool> match,

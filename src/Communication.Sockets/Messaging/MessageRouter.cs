@@ -115,21 +115,21 @@ internal sealed class MessageRouter
     /// <param name="match">业务响应条件</param>
     /// <param name="timeout">含候位的期限</param>
     /// <param name="token">调用方取消令牌</param>
-    /// <param name="id">协议流水号</param>
+    /// <param name="correlationId">协议流水号</param>
     /// <returns>匹配成功的完整帧</returns>
     internal async Task<DataReceivedEventArgs> RequestAsync(
         byte[] data,
         Func<DataReceivedEventArgs, bool> match,
         TimeSpan timeout,
         CancellationToken token,
-        long? id
+        long? correlationId
     )
     {
         Guard.Stream(data, 0, data?.Length ?? 0);
         if (match == null)
             throw new ArgumentNullException(nameof(match));
-        if (id.HasValue != (_options.Correlation != null))
-            throw new ArgumentException("流水号与会话关联策略不一致。", nameof(id));
+        if (correlationId.HasValue != (_options.Correlation != null))
+            throw new ArgumentException("流水号与会话关联策略不一致。", nameof(correlationId));
         using var timer = new CancellationTokenSource(Guard.Duration(timeout, nameof(timeout)));
         lock (_pending)
         {
@@ -153,7 +153,7 @@ internal sealed class MessageRouter
                 timer.Token
             );
             var copy = data;
-            if (!id.HasValue)
+            if (!correlationId.HasValue)
             {
                 var permission = _serial.WaitAsync(deadline.Token);
                 if (!permission.IsCompleted)
@@ -161,7 +161,7 @@ internal sealed class MessageRouter
                 await permission.ConfigureAwait(false);
                 acquired = true;
             }
-            return await ExchangeAsync(copy, match, id ?? 0, false, deadline.Token)
+            return await ExchangeAsync(copy, match, correlationId ?? 0, false, deadline.Token)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
