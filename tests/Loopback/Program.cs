@@ -43,6 +43,9 @@ internal static class Program
     /// <returns>所有回环场景的完成任务</returns>
     private static async Task RunAsync()
     {
+        Console.WriteLine("P5 shutdown");
+        await CheckShutdownAsync();
+        await CheckDesktopAsync();
         Console.WriteLine("P4 frames");
         CheckDecoders();
         await CheckFramingAsync();
@@ -75,6 +78,7 @@ internal static class Program
         await CheckQueueAsync();
         Console.WriteLine("Connect");
         await CheckConnectAsync();
+        Console.WriteLine("Localhost");
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         try
@@ -343,6 +347,7 @@ internal static class Program
                     throw new Exception("unexpected success");
                 }
             );
+            Console.WriteLine($"Connect {action}");
             var start = client.ConnectAsync(caller.Token);
             await entered.Task;
             try
@@ -677,7 +682,131 @@ internal static class Program
     #endregion
 
 
+    #region 桌面示例验收
+    /// <summary>
+    /// 验证两个桌面框架共用的发送、日志限流和连接清理
+    /// </summary>
+    /// <returns>从本机对端验证实际线上字节与显示结果的任务</returns>
+    private static async Task CheckDesktopAsync()
+    {
+        var session = new SocketSamples.ConsoleSession();
+        for (int i = 0; i < 300; i++)
+            session.Log($"line {i}");
+        var batch = session.Drain();
+        Check(
+            batch.Contains("跳过 44") && batch.Contains("line 107") && !batch.Contains("line 108"),
+            "display overflow"
+        );
+        session.Clear();
+        Check(session.Drain().Length == 0, "clear");
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            foreach (bool line in new[] { true, false })
+            {
+                await session.ConnectAsync(
+                    "127.0.0.1",
+                    ((IPEndPoint)listener.LocalEndpoint).Port.ToString(),
+                    true,
+                    line
+                );
+                using var peer = await listener.AcceptTcpClientAsync();
+                await session.SendAsync("A", false);
+                await session.SendAsync("00 FF", true);
+                byte[] expected = line
+                    ? new byte[] { 65, 10, 0, 255, 10 }
+                    : new byte[] { 65, 0, 255 };
+                Check(
+                    (await ReadAsync(peer.GetStream(), expected.Length)).SequenceEqual(expected),
+                    "sample wire"
+                );
+                await peer.GetStream().WriteAsync(new byte[] { 66, 10 }, 0, 2);
+                await UntilAsync(() => session.Drain().Contains("RX B"), "sample receive");
+                await session.StopAsync();
+                Check(session.Status == "未连接", "sample stop");
+            }
+        }
+        finally
+        {
+            listener.Stop();
+            await session.StopAsync();
+        }
+    }
+    #endregion
+
     #region 服务端验收
+    /// <summary>
+    /// 校验双向正常下线、快照隔离与关闭中的串行请求
+    /// </summary>
+    /// <returns>完成全部代次与退出断言的任务</returns>
+    private static async Task CheckShutdownAsync()
+    {
+        using var server = new TcpSocketServer(
+            new TcpServerOptions(
+                new IPEndPoint(IPAddress.Loopback, 0),
+                decoderFactory: () => new FixedLengthFrameDecoder(1)
+            )
+        );
+        int errors = 0;
+        server.Diagnostic += (_, _) => Interlocked.Increment(ref errors);
+        int events = 0;
+        server.DataReceived += (_, e) =>
+        {
+            var ep = e.RemoteEndPoint;
+            Check(ep.Port != 0 && e.Data[0] == 42, "snapshot isolation");
+            ep.Port = 0;
+            e.Data[0] = 0;
+            Interlocked.Increment(ref events);
+        };
+        await server.StartAsync();
+        using var client = new TcpSocketClient(
+            new TcpClientOptions(server.LocalEndPoint!)
+            {
+                Heartbeat = new HeartbeatOptions(
+                    new byte[] { 99 },
+                    _ => false,
+                    TimeSpan.FromSeconds(30),
+                    TimeSpan.FromSeconds(3)
+                ),
+            }
+        );
+        client.Diagnostic += (_, _) => Interlocked.Increment(ref errors);
+        for (int i = 0; i < 12; i++)
+        {
+            await client.ConnectAsync();
+            await client.SendAsync(new byte[] { 42, 42 });
+            await UntilAsync(() => events == 2 * (i + 1), "two frames");
+            if (i % 2 == 0)
+                await server.DisconnectAllAsync();
+            else
+                await client.DisconnectAsync();
+            await UntilAsync(
+                () => server.SessionCount == 0 && client.State == ConnectionState.Disconnected,
+                "clean shutdown"
+            );
+        }
+        await client.ConnectAsync();
+        var requests = Enumerable
+            .Range(0, 32)
+            .Select(_ => client.RequestAsync(new byte[] { 42 }, _ => true, TimeSpan.FromSeconds(5)))
+            .ToArray();
+        await UntilAsync(() => events == 25, "first request");
+        client.Dispose();
+        await client.StopAsync();
+        foreach (var task in requests)
+        {
+            try
+            {
+                await task;
+                throw new Exception("request survived shutdown");
+            }
+            catch (CommunicationException) { }
+        }
+        await server.StopAsync();
+        Check(errors == 0 && events == 25, "no reset or replay");
+    }
+
     /// <summary>
     /// 等待异步事件满足条件，超时保留具体失败场景
     /// </summary>

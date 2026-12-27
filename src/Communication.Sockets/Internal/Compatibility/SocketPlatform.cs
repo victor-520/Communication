@@ -7,10 +7,67 @@ using System.Threading.Tasks;
 namespace Communication.Sockets;
 
 /// <summary>
-/// 集中处理双目标下的地址解析、建连取消和等待中断
+/// 集中处理双目标下的收发、地址解析、建连取消和等待中断
 /// </summary>
 internal static class SocketPlatform
 {
+    #region TCP 分段收发
+    /// <summary>
+    /// 将一次读取限制在当前套接字及其有效缓冲区内
+    /// </summary>
+    /// <param name="socket">会话独占的套接字</param>
+    /// <param name="target">剩余可写区间</param>
+    /// <returns>实际读取字节数，零表示远端结束</returns>
+    internal static Task<int> ReceiveAsync(Socket socket, ArraySegment<byte> target)
+    {
+#if NET472
+        // 桌面 CLR 高频换连接时，任务扩展路径会持续留存会话缓冲区。
+        return Task<int>.Factory.FromAsync(
+            (callback, state) =>
+                socket.BeginReceive(
+                    target.Array!,
+                    target.Offset,
+                    target.Count,
+                    SocketFlags.None,
+                    callback,
+                    state
+                ),
+            socket.EndReceive,
+            null
+        );
+#else
+        return socket.ReceiveAsync(target, SocketFlags.None);
+#endif
+    }
+
+    /// <summary>
+    /// 提交一个 TCP 片段，短写由发送队列续传
+    /// </summary>
+    /// <param name="socket">会话独占的套接字</param>
+    /// <param name="source">本次提交的字节区间</param>
+    /// <returns>本次实际写入字节数</returns>
+    internal static Task<int> SendAsync(Socket socket, ArraySegment<byte> source)
+    {
+#if NET472
+        return Task<int>.Factory.FromAsync(
+            (callback, state) =>
+                socket.BeginSend(
+                    source.Array!,
+                    source.Offset,
+                    source.Count,
+                    SocketFlags.None,
+                    callback,
+                    state
+                ),
+            socket.EndSend,
+            null
+        );
+#else
+        return socket.SendAsync(source, SocketFlags.None);
+#endif
+    }
+    #endregion
+
     #region 连接建立
     /// <summary>
     /// 按解析顺序尝试各地址，每次失败均销毁原套接字

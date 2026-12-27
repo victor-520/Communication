@@ -375,17 +375,17 @@ public sealed class TcpSocketClient : ITcpClient
                             _traffic.Sent,
                             traffic: _traffic
                         );
-                        router = new MessageRouter(
-                            queue,
-                            _options.Messages,
-                            _traffic,
-                            _options.Heartbeat
-                        );
                         lock (_gate)
                         {
                             attempt.Token.ThrowIfCancellationRequested();
                             if (_generation != generation)
                                 throw new OperationCanceledException();
+                            router = new MessageRouter(
+                                queue,
+                                _options.Messages,
+                                _traffic,
+                                _options.Heartbeat
+                            );
                             _session = info = snapshot;
                             _queue = queue;
                             _router = router;

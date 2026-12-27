@@ -347,6 +347,10 @@ public sealed class TcpSocketServer : ITcpServer
     {
         lock (_binding.Gate)
             _running.Remove(task);
+        if (task.Exception is { } error)
+            Failure(
+                new CommunicationException(CommunicationError.Receive, "会话后台任务异常。", error)
+            );
     }
 
     /// <summary>
@@ -390,13 +394,9 @@ public sealed class TcpSocketServer : ITcpServer
     /// 转发单会话的完整帧
     /// </summary>
     /// <param name="args">独立数据快照</param>
-    internal void Received(DataReceivedEventArgs args) =>
-        Callbacks.Raise(
-            this,
-            DataReceived,
-            args,
-            e => Report(new DiagnosticEventArgs(e, args.SessionId))
-        );
+    /// <param name="failure">当前会话复用的服务端诊断回调</param>
+    internal void Received(DataReceivedEventArgs args, Action<CommunicationException> failure) =>
+        Callbacks.Raise(this, DataReceived, args, failure);
 
     /// <summary>
     /// 携带连接身份通知故障

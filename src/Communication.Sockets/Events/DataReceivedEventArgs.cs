@@ -59,6 +59,7 @@ public sealed class DataReceivedEventArgs : EventArgs
     /// </summary>
     /// <param name="data">接收缓冲区</param>
     /// <param name="offset">有效数据偏移</param>
+    /// <param name="privateSnapshot">仅允许 TCP 读取循环共享其未对外暴露的地址快照</param>
     /// <param name="count">有效字节数</param>
     /// <param name="remoteEndPoint">远端地址</param>
     /// <param name="sessionId">会话标识</param>
@@ -67,7 +68,8 @@ public sealed class DataReceivedEventArgs : EventArgs
         int count,
         IPEndPoint remoteEndPoint,
         Guid? sessionId,
-        int offset = 0
+        int offset = 0,
+        bool privateSnapshot = false
     )
     {
         if (data is null)
@@ -76,7 +78,9 @@ public sealed class DataReceivedEventArgs : EventArgs
             throw new ArgumentException("会话标识无效。", nameof(sessionId));
         _data = new byte[count];
         Buffer.BlockCopy(data, offset, _data, 0, count);
-        _remote = Guard.Copy(remoteEndPoint, nameof(remoteEndPoint));
+        _remote = privateSnapshot
+            ? remoteEndPoint
+            : Guard.Copy(remoteEndPoint, nameof(remoteEndPoint));
         SessionId = sessionId;
     }
     #endregion

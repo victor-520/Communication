@@ -1,0 +1,375 @@
+using System;
+using System.Diagnostics;
+using System.Linq;
+using System.Net;
+using System.Threading;
+using System.Threading.Tasks;
+using Communication.Sockets;
+
+#region 负载选择与进程采样
+if (args.Length != 2 || !int.TryParse(args[1], out int size) || size < 1)
+    throw new ArgumentException(
+        "frames|single|split|connect|recover|clients|ramp|writers|large|slow|soak <count or seconds>"
+    );
+var mode = args[0];
+var duration = mode == "soak";
+Require(!duration || size <= 259200);
+using var process = Process.GetCurrentProcess();
+var cpu = process.TotalProcessorTime;
+#if NET8_0
+long baseline = GC.GetTotalAllocatedBytes(true);
+#endif
+long verified = 0;
+int errors = 0;
+void Observe(object? sender, UnobservedTaskExceptionEventArgs e)
+{
+    Fault(e.Exception);
+    e.SetObserved();
+}
+TaskScheduler.UnobservedTaskException += Observe;
+var watch = Stopwatch.StartNew();
+Sample("start");
+try
+{
+    var run = Task.Run(async () =>
+    {
+        switch (mode)
+        {
+            case "split":
+                Split();
+                break;
+            case "clients":
+            case "ramp":
+            case "connect":
+            case "recover":
+                await Connections();
+                break;
+            case "writers":
+            case "slow":
+            case "large":
+            case "single":
+            case "frames":
+            case "soak":
+                await Transfer();
+                break;
+            default:
+                throw new ArgumentException(mode);
+        }
+    });
+    long last = 0;
+    double progress = 0;
+    while (!run.IsCompleted)
+    {
+        using var cancel = new CancellationTokenSource();
+        if (await Task.WhenAny(run, Task.Delay(duration ? 30000 : 2000, cancel.Token)) == run)
+        {
+            cancel.Cancel();
+            break;
+        }
+        Sample("tick");
+        long current = Interlocked.Read(ref verified);
+        if (current != last)
+        {
+            last = current;
+            progress = watch.Elapsed.TotalSeconds;
+        }
+        if (
+            watch.Elapsed.TotalSeconds - progress > 45
+            || watch.Elapsed.TotalSeconds > (duration ? size + 90 : 900)
+        )
+            throw new TimeoutException(mode);
+    }
+    await run;
+    GC.Collect();
+    GC.WaitForPendingFinalizers();
+    // 首次回收后终结器才会释放部分对象，分开报告两个阶段。
+    Sample("finalized");
+    GC.Collect();
+    Require(
+        errors == 0
+            && (duration ? verified > 0 && watch.Elapsed.TotalSeconds >= size : verified == size)
+    );
+    Sample("pass");
+}
+catch (Exception ex)
+{
+    Fault(ex);
+    Sample("FAIL");
+    return 1;
+}
+finally
+{
+    TaskScheduler.UnobservedTaskException -= Observe;
+}
+return 0;
+
+void Sample(string stage)
+{
+    process.Refresh();
+    double t = watch.Elapsed.TotalSeconds;
+    long count = Interlocked.Read(ref verified);
+    long allocated = -1;
+#if NET8_0
+    allocated = GC.GetTotalAllocatedBytes(true) - baseline;
+#endif
+    Console.WriteLine(
+        FormattableString.Invariant(
+            $"{mode} {stage} n={count} sec={t:F3} rate={count / t:F1} cpuSec={(process.TotalProcessorTime - cpu).TotalSeconds:F3} wsMiB={process.WorkingSet64 / 1048576.0:F1} peakMiB={process.PeakWorkingSet64 / 1048576.0:F1} privateMiB={process.PrivateMemorySize64 / 1048576.0:F1} heapMiB={GC.GetTotalMemory(false) / 1048576.0:F1} threads={process.Threads.Count} handles={process.HandleCount} alloc={allocated} errors={errors}"
+        )
+    );
+}
+void Fault(Exception ex)
+{
+    if (Interlocked.Increment(ref errors) <= 3)
+        Console.Error.WriteLine(ex);
+}
+void Diagnose(object? sender, DiagnosticEventArgs e) => Fault(e.Error);
+static void Require(bool ok)
+{
+    if (!ok)
+        throw new InvalidOperationException("Validation failed");
+}
+async Task Until(Func<bool> ready)
+{
+    var timer = Stopwatch.StartNew();
+    while (!ready())
+    {
+        if (errors != 0 || timer.Elapsed.TotalSeconds > 15)
+            throw new TimeoutException(mode);
+        await Task.Delay(1);
+    }
+}
+#endregion
+
+#region 随机分帧
+void Split()
+{
+    var random = new Random(5027);
+    var buffer = new byte[512];
+    var decoder = new DelimiterFrameDecoder(new byte[] { 255, 254, 255 });
+    for (int n = 0; n < size; n++)
+    {
+        var frames = Enumerable
+            .Range(0, random.Next(3, 7))
+            .Select(_ =>
+                Enumerable.Range(0, random.Next(64)).Select(_ => (byte)random.Next(254)).ToArray()
+            )
+            .ToArray();
+        var wire = frames.SelectMany(f => f.Concat(new byte[] { 255, 254, 255 })).ToArray();
+        int end = 0,
+            index = 0;
+        for (int pos = 0; pos < wire.Length; )
+        {
+            // 第一块截断首帧，第二块至少包含前两帧的结束符。
+            int chunk =
+                pos == 0 ? random.Next(1, frames[0].Length + 3)
+                : index == 0
+                    ? random.Next(frames[0].Length + frames[1].Length + 6, wire.Length + 1) - pos
+                : Math.Min(random.Next(1, 96), wire.Length - pos);
+            Buffer.BlockCopy(wire, pos, buffer, end, chunk);
+            pos += chunk;
+            end += chunk;
+            while (
+                decoder.TryDecode(
+                    new ArraySegment<byte>(buffer, 0, end),
+                    out int used,
+                    out var frame
+                )
+            )
+            {
+                Require(frame.SequenceEqual(frames[index++]));
+                end -= used;
+                Buffer.BlockCopy(buffer, used, buffer, 0, end);
+            }
+        }
+        Require(end == 0 && index == frames.Length);
+        Interlocked.Increment(ref verified);
+    }
+}
+#endregion
+
+#region 连接代次与并发接入
+async Task Connections()
+{
+    int width = mode is "clients" or "ramp" ? size : 1;
+    Require(width <= 500);
+    using var server = new TcpSocketServer(
+        new TcpServerOptions(new IPEndPoint(IPAddress.Loopback, 0), 512, maxSessions: 500)
+    );
+    server.Diagnostic += Diagnose;
+    int delivered = 0;
+    server.DataReceived += (_, e) =>
+    {
+        Require(e.Length == 1 && e.Data[0] == 42);
+        Interlocked.Increment(ref delivered);
+    };
+    await server.StartAsync();
+    var clients = Enumerable
+        .Range(0, width)
+        .Select(_ => new TcpSocketClient(
+            new TcpClientOptions(
+                server.LocalEndPoint!,
+                reconnect: new ReconnectOptions(
+                    mode == "recover" ? 1 : 0,
+                    TimeSpan.FromMilliseconds(10)
+                )
+            )
+        ))
+        .ToArray();
+    foreach (var c in clients)
+        c.Diagnostic += Diagnose;
+    try
+    {
+        if (mode == "recover")
+        {
+            await clients[0].ConnectAsync();
+            await Until(() => server.SessionCount == 1);
+        }
+        for (int i = 0; i < size; i += width)
+        {
+            if (mode == "recover")
+            {
+                var old = clients[0].CurrentSession!.Id;
+                await server.DisconnectAllAsync();
+                await Until(() =>
+                    clients[0].CurrentSession is { } s && s.Id != old && server.SessionCount == 1
+                );
+                Require(clients[0].Statistics.ReconnectAttempts == i + 1);
+            }
+            else
+            {
+                if (mode == "ramp")
+                {
+                    for (int start = 0; start < width; start += 50)
+                    {
+                        await Task.WhenAll(
+                            clients.Skip(start).Take(50).Select(c => c.ConnectAsync())
+                        );
+                        await Until(() => server.SessionCount == Math.Min(width, start + 50));
+                    }
+                }
+                else
+                    await Task.WhenAll(clients.Select(c => c.ConnectAsync()));
+                await Until(() => server.SessionCount == width);
+            }
+            await Task.WhenAll(
+                clients.Select(async c =>
+                    Require((await c.SendAsync(new byte[] { 42 })).Status == SendStatus.Sent)
+                )
+            );
+            // 字节计数在解码前递增，等待业务交付后才能主动关闭会话。
+            await Until(() => Volatile.Read(ref delivered) == i + width);
+            Require(server.Statistics.BytesReceived == i + width);
+            if (mode != "recover")
+            {
+                await Task.WhenAll(clients.Select(c => c.DisconnectAsync()));
+                await Until(() => server.SessionCount == 0);
+            }
+            Interlocked.Add(ref verified, width);
+        }
+        await Task.WhenAll(clients.Select(c => c.DisconnectAsync()));
+        await server.StopAsync();
+        Require(server.SessionCount == 0 && server.Statistics.MessagesReceived == size);
+    }
+    finally
+    {
+        foreach (var c in clients)
+            c.Dispose();
+    }
+}
+#endregion
+
+#region 有序传输与慢消费
+async Task Transfer()
+{
+    bool concurrent = mode == "writers";
+    Require(!concurrent || size <= 100);
+    int length = mode == "large" ? 524288 : 8;
+    using var server = new TcpSocketServer(
+        new TcpServerOptions(
+            new IPEndPoint(IPAddress.Loopback, 0),
+            decoderFactory: () => new FixedLengthFrameDecoder(length)
+        )
+    );
+    server.Diagnostic += Diagnose;
+    var seen = new bool[concurrent ? size : 0];
+    server.DataReceived += (_, e) =>
+    {
+        if (mode == "slow")
+            Thread.Sleep(2);
+        byte[] data = e.Data;
+        int id = BitConverter.ToInt32(data, 0);
+        if (concurrent)
+        {
+            Require(!seen[id]);
+            seen[id] = true;
+        }
+        else
+            Require(id == unchecked((int)verified));
+        for (int j = 4; j < data.Length; j++)
+            Require(data[j] == (byte)(id + j));
+        Interlocked.Increment(ref verified);
+    };
+    await server.StartAsync();
+    using var client = new TcpSocketClient(new TcpClientOptions(server.LocalEndPoint!));
+    client.Diagnostic += Diagnose;
+    await client.ConnectAsync();
+    long submitted = 0;
+    async Task Send(long first, int count)
+    {
+        var data = new byte[count * length];
+        for (int k = 0; k < count; k++)
+        {
+            int id = unchecked((int)(first + k));
+            Buffer.BlockCopy(BitConverter.GetBytes(id), 0, data, k * length, 4);
+            for (int j = 4; j < length; j++)
+                data[k * length + j] = (byte)(id + j);
+        }
+        Require((await client.SendAsync(data)).Status == SendStatus.Sent);
+    }
+    if (concurrent)
+    {
+        var gate = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var tasks = Enumerable
+            .Range(0, size)
+            .Select(async i =>
+            {
+                await gate.Task;
+                await Send(i, 1);
+            })
+            .ToArray();
+        gate.SetResult(true);
+        await Task.WhenAll(tasks);
+        submitted = size;
+    }
+    else
+    {
+        var active = Stopwatch.StartNew();
+        do
+        {
+            int batch =
+                mode is "large" or "single" ? 1
+                : duration ? 256
+                : (int)Math.Min(256, size - submitted);
+            await Send(submitted, batch);
+            submitted += batch;
+            if (duration || mode == "large")
+                await Task.Delay(100);
+            if (submitted - Interlocked.Read(ref verified) > 8192)
+                await Until(() => Interlocked.Read(ref verified) == submitted);
+        } while (duration ? active.Elapsed.TotalSeconds < size : submitted < size);
+    }
+    await Until(() => Interlocked.Read(ref verified) == submitted);
+    await client.DisconnectAsync();
+    await Until(() => server.SessionCount == 0);
+    await server.StopAsync();
+    Require(
+        server.Statistics.MessagesReceived == submitted
+            && server.Statistics.BytesReceived == submitted * length
+            && client.Statistics.BytesSent == submitted * length
+            && seen.All(x => x)
+    );
+}
+#endregion

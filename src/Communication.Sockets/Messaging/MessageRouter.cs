@@ -70,6 +70,11 @@ internal sealed class MessageRouter
     /// 关闭后拒绝登记
     /// </summary>
     private bool _closed;
+
+    /// <summary>
+    /// 关闭流程、在途请求与心跳各持有一份，最后退出者释放同步资源
+    /// </summary>
+    private int _leases = 1;
     #endregion
 
     #region Prop
@@ -126,11 +131,6 @@ internal sealed class MessageRouter
         if (id.HasValue != (_options.Correlation != null))
             throw new ArgumentException("流水号与会话关联策略不一致。", nameof(id));
         using var timer = new CancellationTokenSource(Guard.Duration(timeout, nameof(timeout)));
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(
-            token,
-            _stop.Token,
-            timer.Token
-        );
         lock (_pending)
         {
             if (_closed)
@@ -140,12 +140,18 @@ internal sealed class MessageRouter
                 || _bytes + data!.Length > _options.MaxRequestBytes
             )
                 throw new InvalidOperationException("请求容量已满。");
+            _leases++;
             _count++;
             _bytes += data!.Length;
         }
         bool acquired = false;
         try
         {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(
+                token,
+                _stop.Token,
+                timer.Token
+            );
             var copy = data;
             if (!id.HasValue)
             {
@@ -173,6 +179,7 @@ internal sealed class MessageRouter
             }
             if (acquired)
                 _serial.Release();
+            ReleaseLease();
         }
     }
 
@@ -274,6 +281,21 @@ internal sealed class MessageRouter
         Inbox.Close();
         _stop.Cancel();
         _send.Close();
+        ReleaseLease();
+    }
+
+    /// <summary>
+    /// 仅在停止回调、串行许可和心跳均已退出后回收资源
+    /// </summary>
+    private void ReleaseLease()
+    {
+        lock (_pending)
+        {
+            if (--_leases != 0)
+                return;
+        }
+        _serial.Dispose();
+        _stop.Dispose();
     }
     #endregion
 
@@ -354,10 +376,16 @@ internal sealed class MessageRouter
     {
         if (_heartbeat == null)
             return;
-        await opening.ConfigureAwait(false);
+        lock (_pending)
+        {
+            if (_closed)
+                return;
+            _leases++;
+        }
         int failures = 0;
         try
         {
+            await opening.ConfigureAwait(false);
             while (true)
             {
                 await Task.Delay(_heartbeat.Interval, _stop.Token).ConfigureAwait(false);
@@ -386,6 +414,10 @@ internal sealed class MessageRouter
             }
         }
         catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
+        finally
+        {
+            ReleaseLease();
+        }
     }
     #endregion
 

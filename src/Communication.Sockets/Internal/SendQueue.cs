@@ -304,7 +304,18 @@ internal sealed class SendQueue
             if (_pending == 0)
                 _drained.TrySetResult(true);
         }
-        _socket.Dispose();
+        // Windows 上直接关闭挂有接收操作的 TCP 套接字可能令对端收到复位。
+        try
+        {
+            if (_socket.SocketType == SocketType.Stream)
+                _socket.Shutdown(SocketShutdown.Send);
+        }
+        catch (SocketException) { }
+        catch (ObjectDisposedException) { }
+        finally
+        {
+            _socket.Dispose();
+        }
     }
     #endregion
 
@@ -442,7 +453,7 @@ internal sealed class SendQueue
                         );
                         if (segment.Offset == 0)
                             request.Writing?.Invoke();
-                        var pending = _socket.SendAsync(chunk, SocketFlags.None);
+                        var pending = SocketPlatform.SendAsync(_socket, chunk);
                         inFlight = true;
                         return pending;
                     },

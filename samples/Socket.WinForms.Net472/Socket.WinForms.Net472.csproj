@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <IsPackable>false</IsPackable>
+    <UseWindowsForms>true</UseWindowsForms>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Communication.Sockets/Communication.Sockets.csproj" />
+    <Compile Include="../Shared/ConsoleSession.cs" Link="ConsoleSession.cs" />
+  </ItemGroup>
+</Project>

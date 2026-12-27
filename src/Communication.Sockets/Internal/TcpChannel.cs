@@ -124,10 +124,10 @@ internal static class TcpChannel
         var remote = info.RemoteEndPoint;
         while (!token.IsCancellationRequested)
         {
-            int count = await socket
+            int count = await SocketPlatform
                 .ReceiveAsync(
-                    new ArraySegment<byte>(buffer, end, Math.Min(16384, buffer.Length - end)),
-                    SocketFlags.None
+                    socket,
+                    new ArraySegment<byte>(buffer, end, Math.Min(16384, buffer.Length - end))
                 )
                 .ConfigureAwait(false);
             if (count == 0)
@@ -171,7 +171,14 @@ internal static class TcpChannel
                 }
                 start += consumed;
                 router.Route(
-                    new DataReceivedEventArgs(buffer, frame.Count, remote, info.Id, frame.Offset),
+                    new DataReceivedEventArgs(
+                        buffer,
+                        frame.Count,
+                        remote,
+                        info.Id,
+                        frame.Offset,
+                        privateSnapshot: true
+                    ),
                     report,
                     dispatch
                 );

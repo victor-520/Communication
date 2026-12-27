@@ -6,5 +6,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Communication.Sockets/Communication.Sockets.csproj" />
+    <Compile Include="../../samples/Shared/ConsoleSession.cs" Link="ConsoleSession.cs" />
   </ItemGroup>
 </Project>

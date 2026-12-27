@@ -1,6 +1,21 @@
 # Communication
 
-Communication.Sockets 是面向工业设备接入的独立 .NET 类库。P1 提供 TCP、UDP 和分帧契约，以及可直接使用的参数校验和数据模型。当前版本尚未实现网络收发，尚未发布。
+Communication.Sockets 提供 TCP 客户端、TCP 多会话服务端、UDP、分帧、请求响应、重连和心跳。类库面向 net472 与 net8.0，无额外运行时包或 UI 依赖。1.0.0 尚未发布。
+
+## 快速开始
+
+在 Windows 上准备 .NET 10 SDK、.NET 8 桌面运行时和 .NET Framework 4.7.2 引用程序集。只使用类库时可直接引用 src/Communication.Sockets/Communication.Sockets.csproj。以下命令从仓库根目录运行，TCP 两端分别占用一个终端。
+
+```powershell
+dotnet run --project samples/TcpServer.Console
+dotnet run --project samples/TcpClient.Console
+```
+
+客户端输入 hello 并回车，应收到 ACK hello。可再启一个客户端，在服务端输入消息向全部连接广播。空行退出。TCP 示例只监听 127.0.0.1 的 9000 端口，按 LF 分帧。独立 UDP 演示运行 `dotnet run --project samples/Udp.Console`，应输出来源和 00 41 FF。
+
+桌面示例分别为 samples/Socket.WinForms.Net472、samples/Socket.Wpf.Net8、samples/Socket.Wpf.Net10。用 `dotnet run --project` 加对应目录启动，保持默认地址与 LF 选项即可连接上述服务端。发送 HEX 可试 41 42。取消 LF 后按原始字节发送及显示，需自行提供协议结束符。切换配置请先断开。
+
+参阅[使用指南](docs/使用指南.md)、[验证报告与长稳命令](docs/P5验证.md)。
 
 ## 本地验证
 
@@ -35,5 +50,5 @@ Console.WriteLine(options.RemoteEndPoint); // 127.0.0.1:9000
 
 - [公共 API](docs/公共API设计.md) 说明发送结果、缓冲区所有权和事件约束。
 - [架构](docs/架构设计.md) 与 [兼容性](docs/兼容性设计.md) 说明模块边界和双目标方案。
-- [计划](docs/开发计划.md) 与 [进度](docs/开发进度.md) 记录验收范围和下一步。测试位于 [tests](tests/Test-Contracts.ps1)，通信示例将在后续阶段加入 samples。
+- [计划](docs/开发计划.md) 与 [进度](docs/开发进度.md) 记录验收范围和下一步。测试位于 [tests](tests)，独立示例位于 [samples](samples)。
 - [版本记录](CHANGELOG.md) 区分开发中变更和已发布版本。首个目标包为 `Communication.Sockets.1.0.0.nupkg`，许可证待确定。

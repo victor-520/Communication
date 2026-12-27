@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <IsPackable>false</IsPackable>
+    <UseWPF>true</UseWPF>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Communication.Sockets/Communication.Sockets.csproj" />
+    <Compile Include="../Shared/ConsoleSession.cs" Link="ConsoleSession.cs" />
+    <Compile Include="../Shared/MainWindow.xaml.cs" Link="MainWindow.xaml.cs" />
+    <Page Include="../Shared/MainWindow.xaml" Link="MainWindow.xaml" />
+  </ItemGroup>
+</Project>
