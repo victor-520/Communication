@@ -41,6 +41,11 @@ public sealed class TcpServerOptions
     /// 每会话待解析缓存上限，单位为字节，须为正数，默认 1 MiB
     /// </summary>
     public int MaxBufferedBytes { get; }
+
+    /// <summary>
+    /// 监听积压上限，默认 128
+    /// </summary>
+    public int Backlog { get; }
     #endregion
 
 
@@ -60,7 +65,29 @@ public sealed class TcpServerOptions
         Func<IFrameDecoder>? decoderFactory = null,
         int maxBufferedBytes = 1024 * 1024
     )
+        : this(localEndPoint, 128, queue, maxSessions, decoderFactory, maxBufferedBytes) { }
+
+    /// <summary>
+    /// 指定监听积压及独立会话的容量
+    /// </summary>
+    /// <param name="localEndPoint">本地监听地址</param>
+    /// <param name="backlog">正数，限制等待接入的连接</param>
+    /// <param name="queue">每会话发送配置</param>
+    /// <param name="maxSessions">同时活动的会话上限</param>
+    /// <param name="decoderFactory">预留的会话解码器工厂</param>
+    /// <param name="maxBufferedBytes">预留的解码缓存上限</param>
+    public TcpServerOptions(
+        IPEndPoint localEndPoint,
+        int backlog,
+        QueueOptions? queue = null,
+        int maxSessions = 100,
+        Func<IFrameDecoder>? decoderFactory = null,
+        int maxBufferedBytes = 1024 * 1024
+    )
     {
+        if (backlog <= 0)
+            throw new ArgumentOutOfRangeException(nameof(backlog));
+        Backlog = backlog;
         _address = Guard.Copy(localEndPoint, nameof(localEndPoint), false);
         Queue = queue ?? new QueueOptions();
         if (maxSessions <= 0)

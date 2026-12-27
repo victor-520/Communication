@@ -1,5 +1,4 @@
 using System;
-using System.Globalization;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -29,9 +28,7 @@ public static class TcpClientExtensions
     {
         if (client == null)
             throw new ArgumentNullException(nameof(client));
-        if (text == null)
-            throw new ArgumentNullException(nameof(text));
-        return client.SendAsync((encoding ?? Encoding.UTF8).GetBytes(text), cancellationToken);
+        return client.SendAsync(Payload.Encode(text, encoding), cancellationToken);
     }
 
     /// <summary>
@@ -50,27 +47,7 @@ public static class TcpClientExtensions
     {
         if (client == null)
             throw new ArgumentNullException(nameof(client));
-        if (hex == null)
-            throw new ArgumentNullException(nameof(hex));
-        var digits = new StringBuilder(hex.Length);
-        foreach (char c in hex)
-        {
-            if (char.IsWhiteSpace(c))
-                continue;
-            if (!Uri.IsHexDigit(c))
-                throw new FormatException("无效的十六进制字符。");
-            digits.Append(c);
-        }
-        if (digits.Length % 2 != 0)
-            throw new FormatException("十六进制数字须成对。");
-        var data = new byte[digits.Length / 2];
-        for (int i = 0; i < data.Length; i++)
-            data[i] = byte.Parse(
-                digits.ToString(i * 2, 2),
-                NumberStyles.HexNumber,
-                CultureInfo.InvariantCulture
-            );
-        return client.SendAsync(data, cancellationToken);
+        return client.SendAsync(Payload.Hex(hex), cancellationToken);
     }
     #endregion
 }

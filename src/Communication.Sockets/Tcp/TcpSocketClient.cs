@@ -62,19 +62,9 @@ public sealed class TcpSocketClient : ITcpClient
     private Task _notifications = Task.CompletedTask;
 
     /// <summary>
-    /// 累计确认写入量
+    /// 跨连接代次累计的流量
     /// </summary>
-    private long _sent;
-
-    /// <summary>
-    /// 累计读取量
-    /// </summary>
-    private long _received;
-
-    /// <summary>
-    /// 累计满载拒绝数
-    /// </summary>
-    private long _rejected;
+    private readonly Traffic _traffic = new();
     #endregion
 
 
@@ -120,12 +110,7 @@ public sealed class TcpSocketClient : ITcpClient
     public IPEndPoint? RemoteEndPoint => CurrentSession?.RemoteEndPoint;
 
     /// <inheritdoc />
-    public SocketStatistics Statistics =>
-        new(
-            Interlocked.Read(ref _sent),
-            Interlocked.Read(ref _received),
-            Interlocked.Read(ref _rejected)
-        );
+    public SocketStatistics Statistics => _traffic.Snapshot;
     #endregion
 
 
@@ -342,11 +327,7 @@ public sealed class TcpSocketClient : ITcpClient
                         (IPEndPoint)socket.RemoteEndPoint!,
                         DateTimeOffset.UtcNow
                     );
-                    queue = new SendQueue(
-                        socket,
-                        _options.Queue,
-                        n => Interlocked.Add(ref _sent, n)
-                    );
+                    queue = new SendQueue(socket, _options.Queue, _traffic.Sent);
                     lock (_gate)
                     {
                         attempt.Token.ThrowIfCancellationRequested();
@@ -366,19 +347,17 @@ public sealed class TcpSocketClient : ITcpClient
                     throw new TimeoutException("TCP 连接超时。", ex);
                 }
             }
-            var send = queue.RunAsync();
-            var receive = ReceiveAsync(socket, info, connected, generation.Token);
-            await Task.WhenAny(send, receive).ConfigureAwait(false);
-            queue.Close();
-            try
-            {
-                await Task.WhenAll(send, receive).ConfigureAwait(false);
-            }
-            catch (Exception) when (send.IsFaulted)
-            {
-                // 套接字关闭也可能令读取失败，优先保留原始写入故障。
-                await send.ConfigureAwait(false);
-            }
+            await TcpChannel
+                .RunAsync(
+                    socket,
+                    queue,
+                    info,
+                    _traffic,
+                    () => connected,
+                    args => Notify(DataReceived, args, info.Id),
+                    generation.Token
+                )
+                .ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -429,51 +408,6 @@ public sealed class TcpSocketClient : ITcpClient
         }
     }
 
-    /// <summary>
-    /// 唯一读取入口，等待同步订阅者返回形成接收背压
-    /// </summary>
-    /// <param name="socket">本代套接字</param>
-    /// <param name="info">本代身份</param>
-    /// <param name="connected">连接就绪通知</param>
-    /// <param name="token">本代停止令牌</param>
-    /// <returns>对端关闭或本代停止时完成的任务</returns>
-    private async Task ReceiveAsync(
-        Socket socket,
-        SessionInfo info,
-        Task connected,
-        CancellationToken token
-    )
-    {
-        await connected.ConfigureAwait(false);
-        var buffer = new byte[16384];
-        while (!token.IsCancellationRequested)
-        {
-            int count = await socket
-                .ReceiveAsync(new ArraySegment<byte>(buffer), SocketFlags.None)
-                .ConfigureAwait(false);
-            if (count == 0)
-                return;
-            Interlocked.Add(ref _received, count);
-            if (token.IsCancellationRequested)
-                return;
-            DispatchRaw(buffer, count, info);
-        }
-    }
-
-    /// <summary>
-    /// 将读取块交给统一分发入口，后续解码与请求匹配沿用此数据源
-    /// </summary>
-    /// <param name="buffer">循环复用的缓冲区</param>
-    /// <param name="count">本次有效长度</param>
-    /// <param name="info">原连接身份</param>
-    private void DispatchRaw(byte[] buffer, int count, SessionInfo info)
-    {
-        Notify(
-            DataReceived,
-            new DataReceivedEventArgs(buffer, count, info.RemoteEndPoint, info.Id),
-            info.Id
-        );
-    }
     #endregion
 
 
@@ -517,12 +451,7 @@ public sealed class TcpSocketClient : ITcpClient
         CancellationToken cancellationToken = default
     )
     {
-        if (data == null)
-            throw new ArgumentNullException(nameof(data));
-        if (offset < 0 || offset > data.Length)
-            throw new ArgumentOutOfRangeException(nameof(offset));
-        if (count <= 0 || count > data.Length - offset)
-            throw new ArgumentOutOfRangeException(nameof(count));
+        Guard.Stream(data, offset, count);
         SendQueue? queue;
         lock (_gate)
         {
@@ -531,13 +460,7 @@ public sealed class TcpSocketClient : ITcpClient
         }
         if (queue == null)
             return SendOperation.Rejected(SendStatus.Unavailable);
-        var op = queue.Submit(data, offset, count, cancellationToken);
-        if (
-            op.Admission.Status == TaskStatus.RanToCompletion
-            && op.Admission.Result == SendStatus.QueueFull
-        )
-            Interlocked.Increment(ref _rejected);
-        return op;
+        return _traffic.Track(queue.Submit(data, offset, count, cancellationToken));
     }
     #endregion
 
@@ -584,25 +507,7 @@ public sealed class TcpSocketClient : ITcpClient
     /// <param name="id">关联会话</param>
     /// <typeparam name="T">事件参数类型</typeparam>
     private void Notify<T>(EventHandler<T>? handlers, T args, Guid? id)
-        where T : EventArgs
-    {
-        if (handlers == null)
-            return;
-        foreach (EventHandler<T> handler in handlers.GetInvocationList())
-        {
-            try
-            {
-                handler(this, args);
-            }
-            catch (Exception ex)
-            {
-                Report(
-                    new CommunicationException(CommunicationError.Callback, "事件订阅者异常。", ex),
-                    id
-                );
-            }
-        }
-    }
+        where T : EventArgs => Callbacks.Raise(this, handlers, args, error => Report(error, id));
 
     /// <summary>
     /// 隔离诊断订阅异常，避免递归报告
@@ -611,20 +516,7 @@ public sealed class TcpSocketClient : ITcpClient
     /// <param name="id">关联会话</param>
     private void Report(CommunicationException error, Guid? id)
     {
-        var handlers = Diagnostic;
-        if (handlers == null)
-            return;
-        var args = new DiagnosticEventArgs(error, id);
-        foreach (EventHandler<DiagnosticEventArgs> handler in handlers.GetInvocationList())
-        {
-            try
-            {
-                handler(this, args);
-            }
-            catch (Exception)
-            { /* 诊断回调不得再次触发诊断。 */
-            }
-        }
+        Callbacks.Raise(this, Diagnostic, new DiagnosticEventArgs(error, id));
     }
     #endregion
 }

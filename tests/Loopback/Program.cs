@@ -43,6 +43,16 @@ internal static class Program
     /// <returns>所有回环场景的完成任务</returns>
     private static async Task RunAsync()
     {
+        Console.WriteLine("P3 TCP");
+        await CheckServerAsync(IPAddress.Loopback);
+        await CheckStopRaceAsync();
+        Console.WriteLine("P3 UDP");
+        await CheckDatagramsAsync(IPAddress.Loopback);
+        if (Socket.OSSupportsIPv6)
+        {
+            await CheckServerAsync(IPAddress.IPv6Loopback);
+            await CheckDatagramsAsync(IPAddress.IPv6Loopback);
+        }
         Console.WriteLine("Queue");
         await CheckQueueAsync();
         Console.WriteLine("Connect");
@@ -638,6 +648,373 @@ internal static class Program
         await ended.Task;
         Check(client.State == ConnectionState.Disconnected && closed == 2, "remote EOF");
         await client.StopAsync();
+    }
+    #endregion
+
+
+    #region 服务端验收
+    /// <summary>
+    /// 等待异步事件满足条件，超时保留具体失败场景
+    /// </summary>
+    /// <param name="ready">验收条件</param>
+    /// <param name="name">场景名称</param>
+    /// <returns>条件成立的任务</returns>
+    private static async Task UntilAsync(Func<bool> ready, string name)
+    {
+        using var limit = new CancellationTokenSource(5000);
+        while (!ready())
+        {
+            if (limit.IsCancellationRequested)
+                throw new TimeoutException(name);
+            await Task.Delay(5);
+        }
+    }
+
+    /// <summary>
+    /// 核验多会话隔离、慢端背压、容量和连接替换
+    /// </summary>
+    /// <param name="address">回环地址</param>
+    /// <returns>服务端场景的完成任务</returns>
+    private static async Task CheckServerAsync(IPAddress address)
+    {
+        using var server = new TcpSocketServer(
+            new TcpServerOptions(new IPEndPoint(address, 0), backlog: 16, maxSessions: 2)
+        );
+        int opened = 0,
+            closed = 0,
+            errors = 0,
+            rejected = 0,
+            invalid = 0;
+        long received = 0;
+        server.SessionOpened += (_, e) =>
+        {
+            e.Session.DataReceived += (_, args) =>
+            {
+                if (args.SessionId != e.Session.Info.Id)
+                    Interlocked.Increment(ref invalid);
+                Interlocked.Add(ref received, args.Data.Length);
+            };
+            Interlocked.Increment(ref opened);
+            throw new Exception("isolated");
+        };
+        server.SessionClosed += (_, e) =>
+        {
+            if (server.Sessions.Any(s => s.Info.Id == e.Session.Info.Id))
+                Interlocked.Increment(ref invalid);
+            Interlocked.Increment(ref closed);
+        };
+        server.Diagnostic += (_, _) => throw new Exception("diagnostic");
+        server.Diagnostic += (_, e) =>
+        {
+            if (e.Error.Error == CommunicationError.Callback)
+                Interlocked.Increment(ref errors);
+            if (e.Error.Error == CommunicationError.Accept)
+                Interlocked.Increment(ref rejected);
+        };
+        server.DataReceived += (sender, e) =>
+        {
+            _ = server.SendAsync(e.SessionId!.Value, e.Data);
+        };
+        await server.StartAsync();
+        await server.StartAsync();
+        var ep = server.LocalEndPoint!;
+        using var conflict = new TcpSocketServer(new TcpServerOptions(ep));
+        try
+        {
+            await conflict.StartAsync();
+            throw new Exception("duplicate bind");
+        }
+        catch (CommunicationException ex)
+        {
+            Check(ex.Error == CommunicationError.Bind, "bind");
+        }
+        await conflict.StopAsync();
+        using var a = new TcpClient(address.AddressFamily);
+        using var b = new TcpClient(address.AddressFamily);
+        await Task.WhenAll(a.ConnectAsync(address, ep.Port), b.ConnectAsync(address, ep.Port));
+        await UntilAsync(() => Volatile.Read(ref errors) == 2, "callback isolation");
+        var first = server.Sessions.Single(s =>
+            s.Info.RemoteEndPoint.Equals(a.Client.LocalEndPoint)
+        );
+        var second = server.Sessions.Single(s =>
+            s.Info.RemoteEndPoint.Equals(b.Client.LocalEndPoint)
+        );
+        Check(
+            first.Info.Id != second.Info.Id && first.Info.LocalEndPoint.Equals(ep),
+            "connection snapshots"
+        );
+        using (var excess = new TcpClient(address.AddressFamily))
+        {
+            await excess.ConnectAsync(address, ep.Port);
+            await UntilAsync(() => Volatile.Read(ref rejected) == 1, "capacity");
+            Check(server.SessionCount == 2, "limit");
+        }
+        async Task EchoAsync(TcpClient peer, byte value)
+        {
+            var bytes = Enumerable.Repeat(value, 131072).ToArray();
+            await peer.GetStream().WriteAsync(bytes, 0, bytes.Length);
+            Check(
+                (await ReadAsync(peer.GetStream(), bytes.Length)).SequenceEqual(bytes),
+                "cross-session data"
+            );
+        }
+        await Task.WhenAll(EchoAsync(a, 17), EchoAsync(b, 201));
+        await UntilAsync(
+            () => second.Statistics.BytesSent == 131072 && first.Statistics.BytesSent == 131072,
+            "write counters"
+        );
+        Check(received == 262144 && first.Statistics.BytesReceived == 131072, "traffic");
+        var all = await server.BroadcastAsync(new byte[] { 42 });
+        Check(all.Count == 2 && all.Values.All(r => r.Status == SendStatus.Sent), "broadcast");
+        foreach (var peer in new[] { a, b })
+            Check((await ReadAsync(peer.GetStream(), 1))[0] == 42, "broadcast bytes");
+        a.ReceiveBufferSize = 1024;
+        var slow = first.SendAsync(new byte[12 * 1024 * 1024]);
+        await UntilAsync(() => first.Statistics.BytesSent > 131073, "partial progress");
+        var racing = server.BroadcastAsync(new byte[] { 73 });
+        Check(
+            (await ReadAsync(b.GetStream(), 1))[0] == 73 && !slow.IsCompleted,
+            "slow peer isolation"
+        );
+        await server.DisconnectAsync(first.Info.Id);
+        var results = await racing;
+        Check(
+            results.Count == 2
+                && results[first.Info.Id].Status != SendStatus.Sent
+                && results[second.Info.Id].Status == SendStatus.Sent,
+            "broadcast disconnect"
+        );
+        Check(
+            (await slow).Status == SendStatus.Unknown && server.SessionCount == 1,
+            "partial close"
+        );
+        using var replacement = new TcpClient(address.AddressFamily);
+        await replacement.ConnectAsync(address, ep.Port);
+        await UntilAsync(() => Volatile.Read(ref opened) == 3, "replacement");
+        await first.StopAsync();
+        Check(
+            (await server.SendAsync(first.Info.Id, new byte[] { 1 })).Status
+                == SendStatus.Unavailable
+                && server.SessionCount == 2,
+            "old id"
+        );
+        await server.DisconnectAllAsync();
+        Check(
+            server.SessionCount == 0
+                && server.State == ConnectionState.Active
+                && closed == 3
+                && invalid == 0,
+            "disconnect all"
+        );
+        await Task.WhenAll(server.StopAsync(), server.StopAsync());
+        Check(
+            server.LocalEndPoint == null && server.Statistics.BytesReceived == 262144,
+            "retained counters"
+        );
+        await conflict.StartAsync();
+        await conflict.StopAsync();
+        await server.StartAsync();
+        server.Dispose();
+        await server.StopAsync();
+        Check(server.State == ConnectionState.Disposed, "server disposal");
+    }
+
+    /// <summary>
+    /// 反复接入并在下线回调未返回时尝试连接已停止的监听端口
+    /// </summary>
+    /// <returns>停止和通知竞争的完成任务</returns>
+    private static async Task CheckStopRaceAsync()
+    {
+        using var server = new TcpSocketServer(
+            new TcpServerOptions(new IPEndPoint(IPAddress.Loopback, 0))
+        );
+        int opened = 0,
+            closed = 0;
+        var transitions = new System.Collections.Concurrent.ConcurrentQueue<ConnectionState>();
+        server.StateChanged += (_, e) => transitions.Enqueue(e.Current);
+        server.SessionOpened += (_, _) => Interlocked.Increment(ref opened);
+        server.SessionClosed += (_, _) => Interlocked.Increment(ref closed);
+        for (int cycle = 0; cycle < 3; cycle++)
+        {
+            await server.StartAsync();
+            var target = server.LocalEndPoint!;
+            for (int i = 0; i < 20; i++)
+            {
+                using var peer = new TcpClient();
+                await peer.ConnectAsync(target.Address, target.Port);
+            }
+            await UntilAsync(
+                () => Volatile.Read(ref closed) == (cycle + 1) * 20,
+                "connection churn"
+            );
+            await server.StopAsync();
+        }
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        server.SessionClosed += (_, _) =>
+        {
+            entered.TrySetResult(true);
+            release.Wait(5000);
+        };
+        await server.StartAsync();
+        var ep = server.LocalEndPoint!;
+        using var active = new TcpClient();
+        await active.ConnectAsync(ep.Address, ep.Port);
+        await UntilAsync(() => Volatile.Read(ref opened) == 61, "active connection");
+        var stop = server.StopAsync();
+        try
+        {
+            await entered.Task;
+            Check(!stop.IsCompleted, "wait for callback");
+            using var late = new TcpClient();
+            try
+            {
+                await late.ConnectAsync(ep.Address, ep.Port);
+                throw new Exception("late accept");
+            }
+            catch (SocketException) { }
+        }
+        finally
+        {
+            release.Set();
+        }
+        await stop;
+        Check(opened == closed && server.State == ConnectionState.Stopped, "stop race");
+        Check(
+            transitions.SequenceEqual(
+                Enumerable
+                    .Range(0, 4)
+                    .SelectMany(_ =>
+                        new[]
+                        {
+                            ConnectionState.Starting,
+                            ConnectionState.Active,
+                            ConnectionState.Stopping,
+                            ConnectionState.Stopped,
+                        }
+                    )
+            ),
+            "state order"
+        );
+    }
+    #endregion
+
+
+    #region 数据报验收
+    /// <summary>
+    /// 核验单报交付、来源、超限恢复和重新绑定
+    /// </summary>
+    /// <param name="address">回环地址</param>
+    /// <returns>数据报场景的完成任务</returns>
+    private static async Task CheckDatagramsAsync(IPAddress address)
+    {
+        var local = new IPEndPoint(address, 0);
+        using var receiver = new UdpEndpoint(new UdpOptions(local, 4));
+        var packets = new System.Collections.Concurrent.ConcurrentQueue<DataReceivedEventArgs>();
+        int truncated = 0;
+        receiver.DataReceived += (_, e) => packets.Enqueue(e);
+        receiver.Diagnostic += (_, e) =>
+        {
+            if (e.Error.Error == CommunicationError.Receive)
+                Interlocked.Increment(ref truncated);
+        };
+        try
+        {
+            await receiver.StartAsync(new CancellationToken(true));
+            throw new Exception("canceled bind");
+        }
+        catch (OperationCanceledException) { }
+        await receiver.StartAsync();
+        await receiver.StartAsync();
+        var target = receiver.LocalEndPoint!;
+        using var a = new UdpEndpoint(
+            new UdpOptions(
+                local,
+                65535,
+                target,
+                enableBroadcast: address.Equals(IPAddress.Loopback)
+            )
+        );
+        using var b = new UdpEndpoint(new UdpOptions(local));
+        await a.StartAsync();
+        await b.StartAsync();
+        if (address.Equals(IPAddress.Loopback))
+        {
+            using var probe = new Socket(
+                AddressFamily.InterNetwork,
+                SocketType.Dgram,
+                ProtocolType.Udp
+            );
+            probe.Bind(local);
+            SocketPlatform.ConfigureDatagram(probe, new UdpOptions(local));
+            Check(!probe.EnableBroadcast, "broadcast default");
+            SocketPlatform.ConfigureDatagram(
+                probe,
+                new UdpOptions(local, 65535, enableBroadcast: true)
+            );
+            Check(probe.EnableBroadcast, "broadcast opt-in");
+            var group = IPAddress.Parse("239.255.37.10");
+            a.JoinMulticastGroup(group);
+            a.LeaveMulticastGroup(group);
+        }
+        async Task PacketAsync(Task<SendResult> send, UdpEndpoint sender, byte[] expected)
+        {
+            var result = await send;
+            Check(
+                result.Status == SendStatus.Sent && result.BytesSent == expected.Length,
+                "datagram submission " + result.Error
+            );
+            await UntilAsync(() => !packets.IsEmpty, "missing datagram " + expected.Length);
+            Check(
+                packets.TryDequeue(out var packet)
+                    && packet.SessionId == null
+                    && packet.RemoteEndPoint.Equals(sender.LocalEndPoint)
+                    && packet.Data.SequenceEqual(expected),
+                "datagram content"
+            );
+        }
+        await PacketAsync(a.SendAsync(Array.Empty<byte>()), a, Array.Empty<byte>());
+        await PacketAsync(
+            b.SendHexAsync("00 ff 7E 80", target),
+            b,
+            new byte[] { 0, 255, 126, 128 }
+        );
+        await PacketAsync(a.SendAsync("中"), a, Encoding.UTF8.GetBytes("中"));
+        foreach (int size in new[] { 5, 256 })
+        {
+            Check((await a.SendAsync(new byte[size])).Status == SendStatus.Sent, "oversize submit");
+            await UntilAsync(
+                () => Volatile.Read(ref truncated) == (size == 5 ? 1 : 2),
+                "truncation"
+            );
+        }
+        Check(
+            (await a.SendAsync(new byte[] { 3 }, new CancellationToken(true))).Status
+                == SendStatus.Canceled,
+            "udp cancel"
+        );
+        await PacketAsync(a.SendAsync(new byte[] { 4 }), a, new byte[] { 4 });
+        Check(packets.IsEmpty, "truncated prefix");
+        await receiver.StopAsync();
+        Check(
+            (await receiver.SendAsync(Array.Empty<byte>(), a.LocalEndPoint!)).Status
+                == SendStatus.Unavailable,
+            "stopped endpoint"
+        );
+        await receiver.StartAsync();
+        await PacketAsync(
+            b.SendAsync(new byte[] { 9 }, receiver.LocalEndPoint!),
+            b,
+            new byte[] { 9 }
+        );
+        receiver.Dispose();
+        await Task.WhenAll(receiver.StopAsync(), a.StopAsync(), b.StopAsync());
+        Check(
+            receiver.State == ConnectionState.Disposed && receiver.LocalEndPoint == null,
+            "udp dispose"
+        );
     }
     #endregion
 }

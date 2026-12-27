@@ -74,9 +74,7 @@ public interface IUdpEndpoint : IDisposable
     /// <param name="remoteEndPoint">调用时快照的目标地址，端口须非零</param>
     /// <param name="cancellationToken">取消排队或写入的令牌</param>
     /// <returns>本地提交结果，不保证对端收到或处理</returns>
-    /// <exception cref="OperationCanceledException">调用方取消发送</exception>
-    /// <exception cref="TimeoutException">排队与写入合计超过发送期限</exception>
-    /// <exception cref="CommunicationException">套接字写入失败</exception>
+    /// <remarks>取消、超时及写入故障通过发送结果返回</remarks>
     Task<SendResult> SendAsync(
         byte[] data,
         IPEndPoint remoteEndPoint,

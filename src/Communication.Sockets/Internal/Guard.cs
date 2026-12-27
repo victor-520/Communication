@@ -8,6 +8,25 @@ namespace Communication.Sockets;
 /// </summary>
 internal static class Guard
 {
+    #region 字节片段
+    /// <summary>
+    /// 检查 TCP 发送片段，禁止提交空字节流
+    /// </summary>
+    /// <param name="data">原始数组</param>
+    /// <param name="offset">起始下标</param>
+    /// <param name="count">有效长度</param>
+    internal static void Stream(byte[] data, int offset, int count)
+    {
+        if (data == null)
+            throw new ArgumentNullException(nameof(data));
+        if (offset < 0 || offset > data.Length)
+            throw new ArgumentOutOfRangeException(nameof(offset));
+        if (count <= 0 || count > data.Length - offset)
+            throw new ArgumentOutOfRangeException(nameof(count));
+    }
+    #endregion
+
+
     #region 地址快照
     /// <summary>
     /// 复制终结点和地址，隔离外部端口修改和 IPv6 作用域变更

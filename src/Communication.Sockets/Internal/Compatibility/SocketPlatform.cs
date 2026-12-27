@@ -75,6 +75,20 @@ internal static class SocketPlatform
     #endregion
 
 
+    #region 数据报选项
+    /// <summary>
+    /// 仅按显式配置开放广播发送
+    /// </summary>
+    /// <param name="socket">已绑定的 UDP 套接字</param>
+    /// <param name="options">数据报配置</param>
+    internal static void ConfigureDatagram(Socket socket, UdpOptions options)
+    {
+        if (options.EnableBroadcast)
+            socket.EnableBroadcast = true;
+    }
+    #endregion
+
+
     #region 取消等待
     /// <summary>
     /// 只取消等待，旧框架下观察无法中止的解析任务的迟到异常

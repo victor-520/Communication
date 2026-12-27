@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
@@ -68,7 +69,7 @@ internal sealed class SendQueue
     private int _pending;
 
     /// <summary>
-    /// 本次连接独占的套接字
+    /// 本通道独占的套接字
     /// </summary>
     private readonly Socket _socket;
 
@@ -78,24 +79,36 @@ internal sealed class SendQueue
     private readonly QueueOptions _options;
 
     /// <summary>
-    /// 按实际写入量更新客户端统计
+    /// 按实际写入量更新流量统计
     /// </summary>
     private readonly Action<int> _count;
+
+    /// <summary>
+    /// 仅 UDP 使用，报告单报错误后仍可继续发送
+    /// </summary>
+    private readonly Action<CommunicationException>? _report;
     #endregion
 
 
     #region Ctor
     /// <summary>
-    /// 创建仅供一个连接使用的通道
+    /// 创建仅供一个连接或端点使用的通道
     /// </summary>
-    /// <param name="socket">已连接套接字</param>
+    /// <param name="socket">独占套接字</param>
     /// <param name="options">队列配置</param>
     /// <param name="count">写入统计入口</param>
-    internal SendQueue(Socket socket, QueueOptions options, Action<int> count)
+    /// <param name="report">UDP 单报故障通知入口</param>
+    internal SendQueue(
+        Socket socket,
+        QueueOptions options,
+        Action<int> count,
+        Action<CommunicationException>? report = null
+    )
     {
         _socket = socket;
         _options = options;
         _count = count;
+        _report = report;
     }
     #endregion
 
@@ -108,8 +121,15 @@ internal sealed class SendQueue
     /// <param name="offset">起始下标</param>
     /// <param name="length">字节数</param>
     /// <param name="token">调用方取消令牌</param>
+    /// <param name="target">UDP 专用的独立目标快照，TCP 留空</param>
     /// <returns>入队通知和最终结果</returns>
-    internal SendOperation Submit(byte[] data, int offset, int length, CancellationToken token)
+    internal SendOperation Submit(
+        byte[] data,
+        int offset,
+        int length,
+        CancellationToken token,
+        IPEndPoint? target = null
+    )
     {
         lock (_gate)
         {
@@ -128,7 +148,7 @@ internal sealed class SendQueue
                     )
             )
                 return SendOperation.Rejected(SendStatus.QueueFull);
-            var request = new Request(data, offset, length);
+            var request = new Request(data, offset, length, target);
             _pending++;
             if (wait)
             {
@@ -211,7 +231,7 @@ internal sealed class SendQueue
     }
 
     /// <summary>
-    /// 移除未写请求，写入中断则关闭本连接以免破坏字节流
+    /// 移除未写请求，仅 TCP 在途写入中断时关闭连接
     /// </summary>
     /// <param name="request">目标请求</param>
     /// <param name="reason">取消或超时</param>
@@ -222,6 +242,14 @@ internal sealed class SendQueue
             if (request == _active)
             {
                 request.Interruption ??= reason;
+                if (request.Target != null)
+                {
+                    // 已提交的数据报无法撤回，写循环继续持有缓冲区直到系统调用结束。
+                    request.Result.TrySetResult(
+                        new SendResult(SendStatus.Unknown, 0, request.Interruption.Value, null)
+                    );
+                    return;
+                }
             }
             else
             {
@@ -304,7 +332,10 @@ internal sealed class SendQueue
                     await wake.ConfigureAwait(false);
                     continue;
                 }
-                await WriteAsync(request).ConfigureAwait(false);
+                if (request.Target != null)
+                    await DatagramAsync(request, request.Target).ConfigureAwait(false);
+                else
+                    await WriteAsync(request).ConfigureAwait(false);
             }
         }
         finally
@@ -312,6 +343,60 @@ internal sealed class SendQueue
             Close();
             await _drained.Task.ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// 一次提交完整数据报，禁止续写或重放
+    /// </summary>
+    /// <param name="request">当前请求</param>
+    /// <param name="target">目标快照</param>
+    /// <returns>本机提交结束的任务</returns>
+    private async Task DatagramAsync(Request request, IPEndPoint target)
+    {
+        int sent = 0;
+        Exception? failure = null;
+        try
+        {
+            Task<int> pending;
+            lock (_gate)
+            {
+                if (request.Interruption != null)
+                {
+                    _active = null;
+                    request.Result.TrySetResult(new SendResult(request.Interruption.Value, 0));
+                    return;
+                }
+                pending = _socket.SendToAsync(
+                    new ArraySegment<byte>(request.Data),
+                    SocketFlags.None,
+                    target
+                );
+            }
+            sent = await pending.ConfigureAwait(false);
+            _count(sent);
+            if (sent != request.Data.Length)
+                failure = new IOException("数据报未完整提交。");
+        }
+        catch (Exception ex)
+        {
+            failure = ex;
+        }
+        lock (_gate)
+        {
+            _active = null;
+            var reason =
+                request.Interruption ?? (failure == null ? SendStatus.Sent : SendStatus.Failed);
+            var status =
+                request.Interruption != null || failure != null && sent != 0
+                    ? SendStatus.Unknown
+                    : reason;
+            request.Result.TrySetResult(new SendResult(status, sent, reason, failure));
+            request.Data = Array.Empty<byte>();
+        }
+        if (failure != null && request.Interruption == null)
+            _report?.Invoke(
+                new CommunicationException(CommunicationError.Send, "UDP 提交失败。", failure)
+            );
     }
 
     /// <summary>
@@ -426,6 +511,11 @@ internal sealed class SendQueue
         internal byte[] Data;
 
         /// <summary>
+        /// 非空时该请求只提交一次数据报
+        /// </summary>
+        internal readonly IPEndPoint? Target;
+
+        /// <summary>
         /// 支持取消时常数时间移除
         /// </summary>
         internal readonly LinkedListNode<Request> Node;
@@ -458,8 +548,10 @@ internal sealed class SendQueue
         /// <param name="data">外部数组</param>
         /// <param name="offset">起点</param>
         /// <param name="length">长度</param>
-        internal Request(byte[] data, int offset, int length)
+        /// <param name="target">独占的数据报目标</param>
+        internal Request(byte[] data, int offset, int length, IPEndPoint? target)
         {
+            Target = target;
             Data = new byte[length];
             Buffer.BlockCopy(data, offset, Data, 0, length);
             Node = new(this);
