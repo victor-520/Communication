@@ -10,6 +10,41 @@ internal sealed class Traffic
 {
     #region Field
     /// <summary>
+    /// 候位和排队中尚未开始写入的消息数
+    /// </summary>
+    private long _sendQueueLength;
+
+    /// <summary>
+    /// 完整接收帧或数据报数量
+    /// </summary>
+    private long _messagesReceived;
+
+    /// <summary>
+    /// 写入失败或结果未知的次数
+    /// </summary>
+    private long _sendFailures;
+
+    /// <summary>
+    /// 接收或解码故障次数
+    /// </summary>
+    private long _receiveErrors;
+
+    /// <summary>
+    /// 实际发起的自动重连次数
+    /// </summary>
+    private long _reconnectAttempts;
+
+    /// <summary>
+    /// 接收队列因容量不足丢弃的帧数
+    /// </summary>
+    private long _droppedMessages;
+
+    /// <summary>
+    /// 当前接收队列消息数
+    /// </summary>
+    private long _receiveQueueLength;
+
+    /// <summary>
     /// 所属服务端的累计计数器
     /// </summary>
     private readonly Traffic? _total;
@@ -35,16 +70,11 @@ internal sealed class Traffic
     /// <summary>
     /// 各项累计值的快照
     /// </summary>
-    internal SocketStatistics Snapshot =>
-        new(
-            Interlocked.Read(ref _sent),
-            Interlocked.Read(ref _received),
-            Interlocked.Read(ref _rejected)
-        );
+    internal SocketStatistics Snapshot => Capture(null, 0);
     #endregion
 
-
     #region Ctor
+
     /// <summary>
     /// 建立独立计数器
     /// </summary>
@@ -52,8 +82,111 @@ internal sealed class Traffic
     internal Traffic(Traffic? total = null) => _total = total;
     #endregion
 
+    #region 统计快照
+    /// <summary>
+    /// 合并累计值与本次在线状态
+    /// </summary>
+    /// <param name="session">当前连接</param>
+    /// <param name="clients">在线数量</param>
+    /// <returns>独立统计快照</returns>
+    internal SocketStatistics Capture(SessionInfo? session, int clients) =>
+        new(
+            Interlocked.Read(ref _sent),
+            Interlocked.Read(ref _received),
+            Interlocked.Read(ref _rejected)
+        )
+        {
+            SendQueueLength = Interlocked.Read(ref _sendQueueLength),
+            MessagesReceived = Interlocked.Read(ref _messagesReceived),
+            SendFailures = Interlocked.Read(ref _sendFailures),
+            ReceiveErrors = Interlocked.Read(ref _receiveErrors),
+            ReconnectAttempts = Interlocked.Read(ref _reconnectAttempts),
+            DroppedMessages = Interlocked.Read(ref _droppedMessages),
+            ReceiveQueueLength = Interlocked.Read(ref _receiveQueueLength),
+            ClientCount = clients,
+            ConnectedDuration =
+                session == null
+                    ? System.TimeSpan.Zero
+                    : System.TimeSpan.FromTicks(
+                        System.Math.Max(
+                            0,
+                            (System.DateTimeOffset.UtcNow - session.ConnectedAt).Ticks
+                        )
+                    ),
+        };
+    #endregion
 
     #region 流量累计
+    /// <summary>
+    /// 同步发送等待区及正式队列的存量
+    /// </summary>
+    /// <param name="delta">消息数增量</param>
+    internal void SendQueueLength(int delta)
+    {
+        Interlocked.Add(ref _sendQueueLength, delta);
+        _total?.SendQueueLength(delta);
+    }
+
+    /// <summary>
+    /// 更新完整接收帧或数据报数量
+    /// </summary>
+    /// <param name="delta">本次增量</param>
+    internal void MessagesReceived(int delta = 1)
+    {
+        Interlocked.Add(ref _messagesReceived, delta);
+        _total?.MessagesReceived(delta);
+    }
+
+    /// <summary>
+    /// 更新写入失败或结果未知的次数
+    /// </summary>
+    /// <param name="delta">本次增量</param>
+    internal void SendFailures(int delta = 1)
+    {
+        Interlocked.Add(ref _sendFailures, delta);
+        _total?.SendFailures(delta);
+    }
+
+    /// <summary>
+    /// 更新接收或解码故障次数
+    /// </summary>
+    /// <param name="delta">本次增量</param>
+    internal void ReceiveErrors(int delta = 1)
+    {
+        Interlocked.Add(ref _receiveErrors, delta);
+        _total?.ReceiveErrors(delta);
+    }
+
+    /// <summary>
+    /// 更新实际发起的自动重连次数
+    /// </summary>
+    /// <param name="delta">本次增量</param>
+    internal void ReconnectAttempts(int delta = 1)
+    {
+        Interlocked.Add(ref _reconnectAttempts, delta);
+        _total?.ReconnectAttempts(delta);
+    }
+
+    /// <summary>
+    /// 更新接收队列因容量不足丢弃的帧数
+    /// </summary>
+    /// <param name="delta">本次增量</param>
+    internal void DroppedMessages(int delta = 1)
+    {
+        Interlocked.Add(ref _droppedMessages, delta);
+        _total?.DroppedMessages(delta);
+    }
+
+    /// <summary>
+    /// 更新当前接收队列消息数
+    /// </summary>
+    /// <param name="delta">本次增量</param>
+    internal void ReceiveQueueLength(int delta = 1)
+    {
+        Interlocked.Add(ref _receiveQueueLength, delta);
+        _total?.ReceiveQueueLength(delta);
+    }
+
     /// <summary>
     /// 累计本机提交量
     /// </summary>
@@ -89,7 +222,22 @@ internal sealed class Traffic
             Interlocked.Increment(ref _rejected);
             _total?.Track(operation);
         }
+        else
+            return new SendOperation(operation.Admission, CountAsync(operation.Completion));
         return operation;
+    }
+
+    /// <summary>
+    /// 在交付发送终态前累计故障
+    /// </summary>
+    /// <param name="completion">原始发送结果</param>
+    /// <returns>原始发送结果</returns>
+    private async Task<SendResult> CountAsync(Task<SendResult> completion)
+    {
+        var result = await completion.ConfigureAwait(false);
+        if (result.Status is SendStatus.Failed or SendStatus.Unknown)
+            SendFailures();
+        return result;
     }
     #endregion
 }

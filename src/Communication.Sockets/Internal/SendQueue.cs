@@ -15,6 +15,11 @@ internal sealed class SendQueue
 {
     #region Field
     /// <summary>
+    /// 排队及候位数量变动的统计目标
+    /// </summary>
+    private readonly Traffic? _traffic;
+
+    /// <summary>
     /// 保护候位、入队、出队和中断的原子切换
     /// </summary>
     private readonly object _gate = new();
@@ -98,17 +103,20 @@ internal sealed class SendQueue
     /// <param name="options">队列配置</param>
     /// <param name="count">写入统计入口</param>
     /// <param name="report">UDP 单报故障通知入口</param>
+    /// <param name="traffic">队列计数器，独立队列测试可省略</param>
     internal SendQueue(
         Socket socket,
         QueueOptions options,
         Action<int> count,
-        Action<CommunicationException>? report = null
+        Action<CommunicationException>? report = null,
+        Traffic? traffic = null
     )
     {
         _socket = socket;
         _options = options;
         _count = count;
         _report = report;
+        _traffic = traffic;
     }
     #endregion
 
@@ -122,13 +130,15 @@ internal sealed class SendQueue
     /// <param name="length">字节数</param>
     /// <param name="token">调用方取消令牌</param>
     /// <param name="target">UDP 专用的独立目标快照，TCP 留空</param>
+    /// <param name="writing">写端开始提交时启用内部应答标记</param>
     /// <returns>入队通知和最终结果</returns>
     internal SendOperation Submit(
         byte[] data,
         int offset,
         int length,
         CancellationToken token,
-        IPEndPoint? target = null
+        IPEndPoint? target = null,
+        Action? writing = null
     )
     {
         lock (_gate)
@@ -148,7 +158,8 @@ internal sealed class SendQueue
                     )
             )
                 return SendOperation.Rejected(SendStatus.QueueFull);
-            var request = new Request(data, offset, length, target);
+            var request = new Request(data, offset, length, target) { Writing = writing };
+            _traffic?.SendQueueLength(1);
             _pending++;
             if (wait)
             {
@@ -257,6 +268,7 @@ internal sealed class SendQueue
                 if (list == null)
                     return;
                 list.Remove(request.Node);
+                _traffic?.SendQueueLength(-1);
                 if (list == _ready)
                     _bytes -= request.Data.Length;
                 else
@@ -285,6 +297,7 @@ internal sealed class SendQueue
                 item.Finish(SendStatus.Unavailable);
             foreach (var item in _waiting)
                 item.Finish(SendStatus.Unavailable);
+            _traffic?.SendQueueLength(-_ready.Count - _waiting.Count);
             _ready.Clear();
             _waiting.Clear();
             _wake.TrySetResult(true);
@@ -319,6 +332,7 @@ internal sealed class SendQueue
                     if (request != null)
                     {
                         _ready.RemoveFirst();
+                        _traffic?.SendQueueLength(-1);
                         _bytes -= request.Data.Length;
                         _active = request;
                         Promote();
@@ -426,6 +440,8 @@ internal sealed class SendQueue
                             segment.Offset,
                             Math.Min(segment.Count, 65536)
                         );
+                        if (segment.Offset == 0)
+                            request.Writing?.Invoke();
                         var pending = _socket.SendAsync(chunk, SocketFlags.None);
                         inFlight = true;
                         return pending;
@@ -509,6 +525,11 @@ internal sealed class SendQueue
         /// 调用方数据的独立副本
         /// </summary>
         internal byte[] Data;
+
+        /// <summary>
+        /// 仅将待匹配项标为可接收响应，不调用业务委托
+        /// </summary>
+        internal Action? Writing;
 
         /// <summary>
         /// 非空时该请求只提交一次数据报

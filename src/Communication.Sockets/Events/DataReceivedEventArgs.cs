@@ -23,6 +23,11 @@ public sealed class DataReceivedEventArgs : EventArgs
 
     #region Prop
     /// <summary>
+    /// 有效字节数，读取时无需复制数据
+    /// </summary>
+    public int Length => _data.Length;
+
+    /// <summary>
     /// 每次读取返回独立副本，可长期持有
     /// </summary>
     public byte[] Data => (byte[])_data.Clone();
@@ -50,9 +55,10 @@ public sealed class DataReceivedEventArgs : EventArgs
         : this(data, data?.Length ?? 0, remoteEndPoint, sessionId) { }
 
     /// <summary>
-    /// 只复制本次读取的有效前缀，隔离后续复用
+    /// 只复制本次交付的有效片段，隔离后续复用
     /// </summary>
     /// <param name="data">接收缓冲区</param>
+    /// <param name="offset">有效数据偏移</param>
     /// <param name="count">有效字节数</param>
     /// <param name="remoteEndPoint">远端地址</param>
     /// <param name="sessionId">会话标识</param>
@@ -60,7 +66,8 @@ public sealed class DataReceivedEventArgs : EventArgs
         byte[] data,
         int count,
         IPEndPoint remoteEndPoint,
-        Guid? sessionId
+        Guid? sessionId,
+        int offset = 0
     )
     {
         if (data is null)
@@ -68,9 +75,18 @@ public sealed class DataReceivedEventArgs : EventArgs
         if (sessionId == Guid.Empty)
             throw new ArgumentException("会话标识无效。", nameof(sessionId));
         _data = new byte[count];
-        Buffer.BlockCopy(data, 0, _data, 0, count);
+        Buffer.BlockCopy(data, offset, _data, 0, count);
         _remote = Guard.Copy(remoteEndPoint, nameof(remoteEndPoint));
         SessionId = sessionId;
     }
+    #endregion
+    #region 完整帧文本
+    /// <summary>
+    /// 按完整帧解码，默认 UTF-8
+    /// </summary>
+    /// <param name="encoding">调用方指定的字符编码</param>
+    /// <returns>完整帧文本</returns>
+    public string GetText(System.Text.Encoding? encoding = null) =>
+        (encoding ?? System.Text.Encoding.UTF8).GetString(_data);
     #endregion
 }

@@ -7,11 +7,16 @@ using System.Threading.Tasks;
 namespace Communication.Sockets;
 
 /// <summary>
-/// 支持手动重连的 TCP 客户端，每次连接独占收发通道，按原始字节块通知
+/// 每次连接独占收发通道和消息状态的 TCP 客户端
 /// </summary>
 public sealed class TcpSocketClient : ITcpClient
 {
     #region Field
+    /// <summary>
+    /// 当前代次的消息入口，离线时撤销
+    /// </summary>
+    private MessageRouter? _router;
+
     /// <inheritdoc />
     public event EventHandler<StateChangedEventArgs>? StateChanged;
 
@@ -70,6 +75,18 @@ public sealed class TcpSocketClient : ITcpClient
 
     #region Prop
     /// <summary>
+    /// 当前会话的接收队列，连接被撤销后为空
+    /// </summary>
+    public ReceiveQueue? Inbox
+    {
+        get
+        {
+            lock (_gate)
+                return _router?.Inbox;
+        }
+    }
+
+    /// <summary>
     /// 生命周期提交时更新，读取与修改均受状态锁保护
     /// </summary>
     private ConnectionState _state;
@@ -110,7 +127,14 @@ public sealed class TcpSocketClient : ITcpClient
     public IPEndPoint? RemoteEndPoint => CurrentSession?.RemoteEndPoint;
 
     /// <inheritdoc />
-    public SocketStatistics Statistics => _traffic.Snapshot;
+    public SocketStatistics Statistics
+    {
+        get
+        {
+            lock (_gate)
+                return _traffic.Capture(_session, _session == null ? 0 : 1);
+        }
+    }
     #endregion
 
 
@@ -127,7 +151,6 @@ public sealed class TcpSocketClient : ITcpClient
     /// 创建尚未连接的客户端
     /// </summary>
     /// <param name="options">连接及发送配置</param>
-    /// <exception cref="NotSupportedException">启用了自动重连或帧解码</exception>
     public TcpSocketClient(TcpClientOptions options)
         : this(options, SocketPlatform.ConnectAsync) { }
 
@@ -143,8 +166,8 @@ public sealed class TcpSocketClient : ITcpClient
     {
         _connect = connect;
         _options = options ?? throw new ArgumentNullException(nameof(options));
-        if (options.Reconnect.MaxAttempts != 0 || options.DecoderFactory != null)
-            throw new NotSupportedException("当前仅支持手动重连和原始字节块。");
+        if (options.Reconnect == null || options.Messages == null)
+            throw new ArgumentException("缺少连接或消息策略。", nameof(options));
     }
     #endregion
 
@@ -186,7 +209,7 @@ public sealed class TcpSocketClient : ITcpClient
         Begin(false, cancellationToken);
 
     /// <summary>
-    /// 结束原连接后建立一次新连接，不迁移排队请求
+    /// 结束原连接后按配置建立新连接，不迁移排队请求
     /// </summary>
     /// <param name="cancellationToken">取消本次重连的令牌</param>
     /// <returns>新连接就绪任务</returns>
@@ -267,6 +290,7 @@ public sealed class TcpSocketClient : ITcpClient
         var id = _session?.Id;
         _session = null;
         var queue = _queue;
+        _router = null;
         _queue = null;
         Transition(next, id);
         _generation?.Cancel();
@@ -300,118 +324,218 @@ public sealed class TcpSocketClient : ITcpClient
         CancellationToken caller
     )
     {
-        Socket? socket = null;
-        SessionInfo? info = null;
-        Exception? error = null;
-        try
+        await previous.ConfigureAwait(false);
+        var schedule = new RetrySchedule(_options.Reconnect);
+        bool retrying = false;
+        TimeSpan? delay = null;
+        while (true)
         {
-            await previous.ConfigureAwait(false);
-            generation.Token.ThrowIfCancellationRequested();
-            SendQueue queue;
-            Task connected;
-            using (var deadline = new CancellationTokenSource(_options.ConnectTimeout))
-            using (
-                var attempt = CancellationTokenSource.CreateLinkedTokenSource(
-                    generation.Token,
-                    caller,
-                    deadline.Token
-                )
-            )
+            Socket? socket = null;
+            SessionInfo? info = null;
+            Exception? error = null;
+            System.Diagnostics.Stopwatch? online = null;
+            try
             {
-                try
+                if (delay.HasValue)
                 {
-                    socket = await _connect(_options, attempt.Token).ConfigureAwait(false);
-                    var snapshot = new SessionInfo(
-                        Guid.NewGuid(),
-                        (IPEndPoint)socket.LocalEndPoint!,
-                        (IPEndPoint)socket.RemoteEndPoint!,
-                        DateTimeOffset.UtcNow
+                    using var wait = CancellationTokenSource.CreateLinkedTokenSource(
+                        generation.Token,
+                        caller
                     );
-                    queue = new SendQueue(socket, _options.Queue, _traffic.Sent);
-                    lock (_gate)
+                    await Task.Delay(delay.Value, wait.Token).ConfigureAwait(false);
+                }
+                caller.ThrowIfCancellationRequested();
+                generation.Token.ThrowIfCancellationRequested();
+                if (retrying)
+                    _traffic.ReconnectAttempts();
+                SendQueue queue;
+                MessageRouter router;
+                Task connected;
+                using (var deadline = new CancellationTokenSource(_options.ConnectTimeout))
+                using (
+                    var attempt = CancellationTokenSource.CreateLinkedTokenSource(
+                        generation.Token,
+                        caller,
+                        deadline.Token
+                    )
+                )
+                {
+                    try
                     {
-                        attempt.Token.ThrowIfCancellationRequested();
-                        if (_generation != generation)
-                            throw new OperationCanceledException();
-                        _session = info = snapshot;
-                        _queue = queue;
-                        Transition(ConnectionState.Connected, info.Id);
-                        connected = _notifications;
-                        ready.TrySetResult(true);
+                        socket = await _connect(_options, attempt.Token).ConfigureAwait(false);
+                        var snapshot = new SessionInfo(
+                            Guid.NewGuid(),
+                            (IPEndPoint)socket.LocalEndPoint!,
+                            (IPEndPoint)socket.RemoteEndPoint!,
+                            DateTimeOffset.UtcNow
+                        );
+                        queue = new SendQueue(
+                            socket,
+                            _options.Queue,
+                            _traffic.Sent,
+                            traffic: _traffic
+                        );
+                        router = new MessageRouter(
+                            queue,
+                            _options.Messages,
+                            _traffic,
+                            _options.Heartbeat
+                        );
+                        lock (_gate)
+                        {
+                            attempt.Token.ThrowIfCancellationRequested();
+                            if (_generation != generation)
+                                throw new OperationCanceledException();
+                            _session = info = snapshot;
+                            _queue = queue;
+                            _router = router;
+                            online = System.Diagnostics.Stopwatch.StartNew();
+                            caller = CancellationToken.None;
+                            Transition(ConnectionState.Connected, info.Id);
+                            connected = _notifications;
+                            ready.TrySetResult(true);
+                        }
+                    }
+                    catch (Exception ex) when (attempt.IsCancellationRequested)
+                    {
+                        if (generation.IsCancellationRequested || caller.IsCancellationRequested)
+                            throw new OperationCanceledException("连接已取消。", ex, caller);
+                        throw new TimeoutException("TCP 连接超时。", ex);
                     }
                 }
-                catch (Exception ex) when (attempt.IsCancellationRequested)
-                {
-                    if (generation.IsCancellationRequested || caller.IsCancellationRequested)
-                        throw new OperationCanceledException("连接已取消。", ex, caller);
-                    throw new TimeoutException("TCP 连接超时。", ex);
-                }
+                await TcpChannel
+                    .RunAsync(
+                        socket,
+                        queue,
+                        info,
+                        _traffic,
+                        () => connected,
+                        args => Notify(DataReceived, args, info.Id),
+                        router,
+                        _options.DecoderFactory,
+                        Math.Min(_options.MaxBufferedBytes, _options.Messages.MaxFrameLength),
+                        failure => Report(failure, info.Id),
+                        generation.Token
+                    )
+                    .ConfigureAwait(false);
             }
-            await TcpChannel
-                .RunAsync(
-                    socket,
-                    queue,
-                    info,
-                    _traffic,
-                    () => connected,
-                    args => Notify(DataReceived, args, info.Id),
-                    generation.Token
-                )
-                .ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            error = ex is OperationCanceledException or TimeoutException or CommunicationException
-                ? ex
-                : new CommunicationException(
-                    info == null ? CommunicationError.Connect : CommunicationError.Receive,
-                    info == null ? "TCP 连接失败。" : "TCP 接收失败。",
-                    ex
-                );
-        }
-        finally
-        {
-            socket?.Dispose();
+            catch (Exception ex)
+            {
+                error = ex
+                    is OperationCanceledException
+                        or TimeoutException
+                        or CommunicationException
+                    ? ex
+                    : new CommunicationException(
+                        info == null ? CommunicationError.Connect : CommunicationError.Receive,
+                        info == null ? "TCP 连接失败。" : "TCP 接收失败。",
+                        ex
+                    );
+            }
+            finally
+            {
+                socket?.Dispose();
+            }
             Task notifications;
             lock (_gate)
             {
-                if (_generation == generation)
+                bool current = _generation == generation;
+                bool canceled =
+                    !current
+                    || generation.IsCancellationRequested
+                    || caller.IsCancellationRequested
+                    || error is OperationCanceledException;
+                bool fault = !canceled && error != null;
+                delay =
+                    !canceled && (ready.Task.IsCompleted || _options.Reconnect.RetryInitial)
+                        ? schedule.Next(online?.Elapsed)
+                        : null;
+                if (current)
                 {
-                    _generation = null;
                     _session = null;
                     _queue = null;
+                    _router = null;
+                    if (!delay.HasValue)
+                        _generation = null;
                     if (_state != ConnectionState.Disposed)
                     {
-                        bool fault =
-                            !generation.IsCancellationRequested
-                            && error != null
-                            && error is not OperationCanceledException;
                         Transition(
-                            fault ? ConnectionState.Faulted : ConnectionState.Disconnected,
+                            delay.HasValue ? ConnectionState.Reconnecting
+                                : fault ? ConnectionState.Faulted
+                                : ConnectionState.Disconnected,
                             info?.Id
                         );
-                        if (fault && info != null && error is CommunicationException failure)
-                            Schedule(() => Report(failure, info.Id));
+                        if (fault)
+                        {
+                            var failure =
+                                error as CommunicationException
+                                ?? new CommunicationException(
+                                    CommunicationError.Connect,
+                                    "连接尝试失败。",
+                                    error
+                                );
+                            if (
+                                info != null
+                                && failure.Error
+                                    is CommunicationError.Receive
+                                        or CommunicationError.Decode
+                            )
+                                _traffic.ReceiveErrors();
+                            Schedule(() => Report(failure, info?.Id));
+                        }
                     }
                 }
                 notifications = _notifications;
-            }
-            generation.Dispose();
-            if (info == null)
-            {
-                if (error == null || error is OperationCanceledException)
-                    ready.TrySetCanceled();
-                else
-                    ready.TrySetException(error);
+                if (!delay.HasValue && !ready.Task.IsCompleted)
+                {
+                    if (canceled)
+                        ready.TrySetCanceled();
+                    else
+                        ready.TrySetException(error!);
+                }
             }
             await notifications.ConfigureAwait(false);
+            if (!delay.HasValue)
+            {
+                generation.Dispose();
+                return;
+            }
+            retrying = true;
         }
     }
-
     #endregion
 
 
     #region 请求提交
+
+    /// <summary>
+    /// 发送一次请求并等待对应的完整响应，已提交后取消或超时会关闭本连接
+    /// </summary>
+    /// <param name="data">已按协议编码的请求</param>
+    /// <param name="match">响应判定条件</param>
+    /// <param name="timeout">含排队时间的总期限</param>
+    /// <param name="cancellationToken">本次请求的取消令牌</param>
+    /// <param name="correlationId">有关联策略时必须提供唯一流水号</param>
+    /// <returns>成功匹配的响应快照</returns>
+    public Task<DataReceivedEventArgs> RequestAsync(
+        byte[] data,
+        Func<DataReceivedEventArgs, bool> match,
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default,
+        long? correlationId = null
+    )
+    {
+        MessageRouter? router;
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            router = _router;
+        }
+        if (router == null)
+            throw new InvalidOperationException("当前未连接。");
+        return router.RequestAsync(data, match, timeout, cancellationToken, correlationId);
+    }
+
     /// <summary>
     /// 观察整个数组的入队和写入结果
     /// </summary>

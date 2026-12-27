@@ -39,4 +39,9 @@ public enum CommunicationError
     /// 事件订阅者同步抛出异常
     /// </summary>
     Callback = 6,
+
+    /// <summary>
+    /// 应用层心跳连续失败
+    /// </summary>
+    Heartbeat = 7,
 }

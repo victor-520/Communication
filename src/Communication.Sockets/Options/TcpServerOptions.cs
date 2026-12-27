@@ -18,6 +18,11 @@ public sealed class TcpServerOptions
 
     #region Prop
     /// <summary>
+    /// 各会话独立使用的消息策略
+    /// </summary>
+    public MessageOptions Messages { get; init; } = new();
+
+    /// <summary>
     /// 本地绑定地址，端口零表示自动分配，每次返回副本
     /// </summary>
     public IPEndPoint LocalEndPoint => Guard.Copy(_address, nameof(LocalEndPoint));
@@ -74,8 +79,8 @@ public sealed class TcpServerOptions
     /// <param name="backlog">正数，限制等待接入的连接</param>
     /// <param name="queue">每会话发送配置</param>
     /// <param name="maxSessions">同时活动的会话上限</param>
-    /// <param name="decoderFactory">预留的会话解码器工厂</param>
-    /// <param name="maxBufferedBytes">预留的解码缓存上限</param>
+    /// <param name="decoderFactory">会话解码器工厂</param>
+    /// <param name="maxBufferedBytes">解码缓存上限</param>
     public TcpServerOptions(
         IPEndPoint localEndPoint,
         int backlog,

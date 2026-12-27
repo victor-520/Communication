@@ -43,6 +43,24 @@ internal static class Program
     /// <returns>所有回环场景的完成任务</returns>
     private static async Task RunAsync()
     {
+        Console.WriteLine("P4 frames");
+        CheckDecoders();
+        await CheckFramingAsync();
+        var local = new TcpListener(IPAddress.Loopback, 0);
+        local.Start();
+        try
+        {
+            Console.WriteLine("P4 requests");
+            await CheckRequestsAsync(local);
+            Console.WriteLine("P4 reconnect");
+            await CheckRecoveryAsync(local);
+            Console.WriteLine("P4 heartbeat");
+            await CheckHeartbeatAsync(local);
+        }
+        finally
+        {
+            local.Stop();
+        }
         Console.WriteLine("P3 TCP");
         await CheckServerAsync(IPAddress.Loopback);
         await CheckStopRaceAsync();
@@ -181,10 +199,12 @@ internal static class Program
                 SocketType.Stream,
                 ProtocolType.Tcp
             );
+            var traffic = new Traffic();
             var queue = new SendQueue(
                 socket,
                 new QueueOptions(2, mode, TimeSpan.FromMilliseconds(500), 5),
-                _ => { }
+                _ => { },
+                traffic: traffic
             );
             using var cancel = new CancellationTokenSource();
             var first = queue.Submit(input, 0, 4, cancel.Token);
@@ -224,8 +244,13 @@ internal static class Program
                     : await c.Admission == SendStatus.QueueFull,
                 "message limit"
             );
+            Check(
+                traffic.Snapshot.SendQueueLength == (mode == QueueFullMode.Wait ? 3 : 2),
+                "send depth"
+            );
             queue.Close();
             await queue.RunAsync();
+            Check(traffic.Snapshot.SendQueueLength == 0, "send drained");
             Check(
                 (await a.Completion).Status == SendStatus.Unavailable
                     && (await b.Completion).Status == SendStatus.Unavailable,
@@ -1015,6 +1040,530 @@ internal static class Program
             receiver.State == ConnectionState.Disposed && receiver.LocalEndPoint == null,
             "udp dispose"
         );
+    }
+    #endregion
+
+    #region 分帧与编码
+    /// <summary>
+    /// 按随机增长的可见前缀验证结束符回退、长度计算和跨块字符
+    /// </summary>
+    private static void CheckDecoders()
+    {
+        var rng = new Random(917);
+        var wire = Payload.Encode(string.Concat(Enumerable.Repeat("中aaab", 400)));
+        var decoder = new DelimiterFrameDecoder(Payload.Encode("aab"));
+        int offset = 0,
+            end = 0,
+            frames = 0;
+        while (end < wire.Length)
+        {
+            end = Math.Min(wire.Length, end + rng.Next(1, 27));
+            while (
+                decoder.TryDecode(
+                    new ArraySegment<byte>(wire, offset, end - offset),
+                    out var used,
+                    out var part
+                )
+            )
+            {
+                Check(
+                    used == 7
+                        && Encoding.UTF8.GetString(part.Array!, part.Offset, part.Count) == "中a",
+                    "random split"
+                );
+                offset += used;
+                frames++;
+            }
+        }
+        Check(frames == 400 && offset == wire.Length, "sticky");
+        var text = Encoding.UTF8.GetDecoder();
+        Check(
+            string.Concat(
+                Payload.Encode("中文🌙").Select(b => Payload.DecodeBlock(text, new[] { b }))
+            ) == "中文🌙",
+            "UTF8 stream"
+        );
+        Check(Payload.ToHex(Payload.Hex(" af 00\t10 ")) == "AF 00 10", "HEX");
+        foreach (string bad in new[] { "1", "0 G", "A B", "0xFF", "11G0" })
+        {
+            try
+            {
+                Payload.Hex(bad);
+                throw new Exception("HEX accepted");
+            }
+            catch (FormatException) { }
+        }
+        var field = new LengthFieldFrameDecoder(1, 2, true, 1, true, 3);
+        Check(
+            field.TryDecode(
+                new ArraySegment<byte>(new byte[] { 7, 4, 0, 6, 5, 4 }),
+                out var n,
+                out var frame
+            )
+                && n == 5
+                && frame.Offset == 3
+                && frame.Count == 2,
+            "little endian adjustment"
+        );
+        Check(
+            new LengthFieldFrameDecoder(0, 2).TryDecode(
+                new ArraySegment<byte>(new byte[] { 0, 1, 4 }),
+                out n,
+                out _
+            )
+                && n == 3,
+            "big endian"
+        );
+        foreach (var bytes in new[] { new byte[8], Enumerable.Repeat((byte)255, 8).ToArray() })
+        {
+            try
+            {
+                new LengthFieldFrameDecoder(0, 8, includesHeader: true).TryDecode(
+                    new ArraySegment<byte>(bytes),
+                    out _,
+                    out _
+                );
+                throw new Exception("illegal length accepted");
+            }
+            catch (FormatException) { }
+        }
+        Check(
+            new DelimiterFrameDecoder(new byte[] { 13 }, true).TryDecode(
+                new ArraySegment<byte>(new byte[] { 13 }),
+                out _,
+                out frame
+            )
+                && frame.Count == 1,
+            "keep CR"
+        );
+    }
+
+    /// <summary>
+    /// 验证独立解码状态、大帧、满载策略及异常尾帧
+    /// </summary>
+    /// <returns>全部服务端场景的完成任务</returns>
+    private static async Task CheckFramingAsync()
+    {
+        using var server = new TcpSocketServer(
+            new TcpServerOptions(
+                new IPEndPoint(IPAddress.Loopback, 0),
+                decoderFactory: () => new DelimiterFrameDecoder(new byte[] { 13, 10 })
+            )
+            {
+                Messages = new MessageOptions(
+                    maxFrameLength: 262144,
+                    deliverEmpty: false,
+                    receiveCapacity: 2,
+                    receiveBytes: 20
+                )
+                {
+                    DropOldest = true,
+                },
+            }
+        );
+        var events = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        int errors = 0;
+        server.Diagnostic += (_, e) =>
+        {
+            if (e.Error.Error == CommunicationError.Decode)
+                Interlocked.Increment(ref errors);
+        };
+        server.DataReceived += (_, e) =>
+            events.Enqueue(e.Length > 20 ? e.Length.ToString() : e.GetText());
+        await server.StartAsync();
+        var ep = server.LocalEndPoint!;
+        using var a = new TcpClient();
+        using var b = new TcpClient();
+        await a.ConnectAsync(ep.Address, ep.Port);
+        await UntilAsync(() => server.SessionCount == 1, "first");
+        var session = (TcpSession)server.Sessions.Single();
+        await b.ConnectAsync(ep.Address, ep.Port);
+        var first = a.GetStream();
+        var second = b.GetStream();
+        var data = Payload.Encode("甲\r\n");
+        await first.WriteAsync(data, 0, 1);
+        await UntilAsync(() => session.Statistics.BytesReceived == 1, "fragment");
+        await second.WriteAsync(Payload.Encode("乙\r\n"), 0, 5);
+        await UntilAsync(() => events.Count == 1, "second");
+        await first.WriteAsync(data, 1, 3);
+        await UntilAsync(() => session.Statistics.BytesReceived == 4, "pending CR");
+        var tail = Payload.Encode("\n\r\n2\r\n3\r\n4\r\n");
+        await first.WriteAsync(tail, 0, tail.Length);
+        await UntilAsync(() => events.Count == 5, "framed");
+        Check(
+            events.SequenceEqual(new[] { "乙", "甲", "2", "3", "4" })
+                && session.Inbox.Count == 2
+                && session.Statistics.DroppedMessages == 2,
+            "bounded order"
+        );
+        Check(session.Inbox.TryRead(out var item) && item!.GetText() == "3", "oldest");
+        session.Inbox.Clear();
+        Check(session.Inbox.Count == 0 && server.Statistics.ClientCount == 2, "clear");
+        var query = session.RequestAsync(
+            new byte[] { 55 },
+            x => x.GetText() == "ok",
+            TimeSpan.FromSeconds(2)
+        );
+        Check((await ReadAsync(first, 1))[0] == 55, "server request");
+        await first.WriteAsync(Payload.Encode("ok\r\n"), 0, 4);
+        Check((await query).GetText() == "ok" && events.Count == 5, "server response");
+        var large = Payload.Encode(new string('x', 262142) + "\r\n");
+        await first.WriteAsync(large, 0, large.Length);
+        await UntilAsync(() => events.Contains("262142"), "large");
+        await first.WriteAsync(new byte[262144], 0, 262144);
+        await UntilAsync(() => Volatile.Read(ref errors) == 1, "oversize");
+        await second.WriteAsync(new byte[] { 13 }, 0, 1);
+        b.Client.Shutdown(SocketShutdown.Send);
+        await UntilAsync(() => Volatile.Read(ref errors) == 2, "trailing");
+        await server.StopAsync();
+        Check(
+            server.Statistics.ReceiveErrors == 2 && server.Statistics.ReceiveQueueLength == 0,
+            "fault stats"
+        );
+    }
+    #endregion
+
+    #region 应答竞争
+    /// <summary>
+    /// 验证主动上报、串行候位、迟到隔离、取消竞争及乱序关联
+    /// </summary>
+    /// <param name="listener">回环对端</param>
+    /// <returns>请求验收任务</returns>
+    private static async Task CheckRequestsAsync(TcpListener listener)
+    {
+        var ep = (IPEndPoint)listener.LocalEndpoint;
+        var timeout = TimeSpan.FromSeconds(3);
+        using (
+            var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+        )
+        {
+            var traffic = new Traffic();
+            var queue = new SendQueue(socket, new QueueOptions(), traffic.Sent);
+            var router = new MessageRouter(queue, new MessageOptions(receiveCapacity: 1), traffic);
+            using var stop = new CancellationTokenSource();
+            var queued = router.RequestAsync(
+                new byte[] { 1 },
+                _ => true,
+                timeout,
+                stop.Token,
+                null
+            );
+            router.Route(new DataReceivedEventArgs(new byte[] { 9 }, ep), _ => { }, _ => { });
+            Check(router.Inbox.Count == 1, "report before write");
+            stop.Cancel();
+            try
+            {
+                await queued;
+                throw new Exception("queued cancel");
+            }
+            catch (OperationCanceledException) { }
+            Check(router.Inbox.Count == 1, "queue cancel preserves connection");
+            router.Close();
+            await queue.RunAsync();
+        }
+        using (
+            var broken = new TcpSocketClient(
+                new TcpClientOptions(ep, decoderFactory: () => new InvalidDecoder())
+            )
+        )
+        {
+            await broken.ConnectAsync();
+            using var badPeer = await listener.AcceptTcpClientAsync();
+            await badPeer.GetStream().WriteAsync(new byte[] { 1 }, 0, 1);
+            await UntilAsync(() => broken.State == ConnectionState.Faulted, "invalid custom slice");
+            Check(broken.Statistics.ReceiveErrors == 1, "custom decoder guard");
+            await broken.StopAsync();
+        }
+        using var client = new TcpSocketClient(
+            new TcpClientOptions(ep, decoderFactory: () => new FixedLengthFrameDecoder(1))
+            {
+                Messages = new MessageOptions(maxPendingRequests: 2, receiveCapacity: 1),
+            }
+        );
+        int callbacks = 0;
+        client.Diagnostic += (_, e) =>
+        {
+            if (e.Error.Error == CommunicationError.Callback && e.Error.InnerException == null)
+                Interlocked.Increment(ref callbacks);
+        };
+        await client.ConnectAsync();
+        using var old = await listener.AcceptTcpClientAsync();
+        var stream = old.GetStream();
+        var inbox = client.Inbox!;
+        var first = client.RequestAsync(
+            new byte[] { 1 },
+            e => e.Data[0] == 9 ? throw new Exception("private") : e.Data[0] == 2,
+            timeout
+        );
+        var second = client.RequestAsync(new byte[] { 3 }, e => e.Data[0] == 4, timeout);
+        try
+        {
+            await client.RequestAsync(new byte[] { 5 }, _ => true, timeout);
+            throw new Exception("limit");
+        }
+        catch (InvalidOperationException) { }
+        Check((await ReadAsync(stream, 1))[0] == 1 && !stream.DataAvailable, "serial");
+        await stream.WriteAsync(new byte[] { 9, 8, 2 }, 0, 3);
+        Check(
+            (await first).Data[0] == 2
+                && callbacks == 1
+                && inbox.TryRead(out var push)
+                && push!.Data[0] == 9
+                && client.Statistics.DroppedMessages == 1,
+            "mixed"
+        );
+        Check((await ReadAsync(stream, 1))[0] == 3, "next serial");
+        await stream.WriteAsync(new byte[] { 4 }, 0, 1);
+        await second;
+        var late = client.RequestAsync(new byte[] { 5 }, _ => true, TimeSpan.FromMilliseconds(150));
+        await ReadAsync(stream, 1);
+        var waiting = client.RequestAsync(new byte[] { 6 }, _ => true, timeout);
+        try
+        {
+            await late;
+            throw new Exception("timeout");
+        }
+        catch (TimeoutException) { }
+        try
+        {
+            await waiting;
+            throw new Exception("queued replay");
+        }
+        catch (CommunicationException) { }
+        await client.DisconnectAsync();
+        await client.ConnectAsync();
+        using var fresh = await listener.AcceptTcpClientAsync();
+        var next = client.RequestAsync(new byte[] { 7 }, _ => true, timeout);
+        await ReadAsync(fresh.GetStream(), 1);
+        try
+        {
+            await stream.WriteAsync(new byte[] { 66 }, 0, 1);
+        }
+        catch (System.IO.IOException) { }
+        await fresh.GetStream().WriteAsync(new byte[] { 77 }, 0, 1);
+        Check((await next).Data[0] == 77 && inbox != client.Inbox, "late generation");
+        using var cancel = new CancellationTokenSource();
+        using var entered = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        var race = client.RequestAsync(
+            new byte[] { 8 },
+            _ =>
+            {
+                entered.Set();
+                resume.Wait(3000);
+                return true;
+            },
+            timeout,
+            cancel.Token
+        );
+        await ReadAsync(fresh.GetStream(), 1);
+        await fresh.GetStream().WriteAsync(new byte[] { 88 }, 0, 1);
+        await UntilAsync(() => entered.IsSet, "matcher entered");
+        cancel.Cancel();
+        resume.Set();
+        try
+        {
+            await race;
+            throw new Exception("cancel");
+        }
+        catch (OperationCanceledException) { }
+        await client.DisconnectAsync();
+        using var parallel = new TcpSocketClient(
+            new TcpClientOptions(ep, decoderFactory: () => new FixedLengthFrameDecoder(1))
+            {
+                Messages = new MessageOptions(receiveCapacity: 20)
+                {
+                    Correlation = e => e.Data[0],
+                    PublishResponses = true,
+                },
+            }
+        );
+        await parallel.ConnectAsync();
+        using var peer = await listener.AcceptTcpClientAsync();
+        var requests = Enumerable
+            .Range(1, 16)
+            .Select(i =>
+                parallel.RequestAsync(new[] { (byte)i }, _ => true, timeout, correlationId: i)
+            )
+            .ToArray();
+        var bytes = await ReadAsync(peer.GetStream(), 16);
+        Array.Reverse(bytes);
+        await peer.GetStream().WriteAsync(bytes, 0, 16);
+        var results = await Task.WhenAll(requests);
+        await UntilAsync(() => parallel.Inbox!.Count == 16, "publish responses");
+        Check(
+            results.Select(e => (int)e.Data[0]).SequenceEqual(Enumerable.Range(1, 16)),
+            "correlation"
+        );
+        var unfinished = parallel.RequestAsync(
+            new byte[] { 21 },
+            _ => true,
+            timeout,
+            correlationId: 21
+        );
+        await ReadAsync(peer.GetStream(), 1);
+        peer.Close();
+        try
+        {
+            await unfinished;
+            throw new Exception("disconnect");
+        }
+        catch (CommunicationException) { }
+        await parallel.StopAsync();
+    }
+    #endregion
+
+    #region 重连与探测
+    /// <summary>
+    /// 验证首次失败、快速掉线、预算重置和停止退避
+    /// </summary>
+    /// <param name="listener">本地监听器</param>
+    /// <returns>重连验收任务</returns>
+    private static async Task CheckRecoveryAsync(TcpListener listener)
+    {
+        var ep = (IPEndPoint)listener.LocalEndpoint;
+        var options = new ReconnectOptions(2, TimeSpan.FromMilliseconds(20))
+        {
+            RetryInitial = true,
+            Exponential = true,
+            StablePeriod = TimeSpan.FromSeconds(10),
+            MaxDelay = TimeSpan.FromMilliseconds(30),
+        };
+        var plan = new RetrySchedule(options);
+        Check(
+            plan.Next(null) == options.Delay
+                && plan.Next(TimeSpan.Zero) == options.MaxDelay
+                && plan.Next(null) == null
+                && plan.Next(options.StablePeriod) == options.Delay,
+            "backoff"
+        );
+        int attempts = 0;
+        using var client = new TcpSocketClient(
+            new TcpClientOptions(
+                ep,
+                reconnect: options,
+                decoderFactory: () => new DelimiterFrameDecoder(new byte[] { 10 })
+            )
+            {
+                Messages = new MessageOptions(receiveCapacity: 1),
+            },
+            (o, t) =>
+                Interlocked.Increment(ref attempts) == 1
+                    ? throw new SocketException()
+                    : SocketPlatform.ConnectAsync(o, t)
+        );
+        await client.ConnectAsync();
+        using var old = await listener.AcceptTcpClientAsync();
+        var id = client.CurrentSession!.Id;
+        await old.GetStream().WriteAsync(new byte[] { 1 }, 0, 1);
+        await UntilAsync(() => client.Statistics.BytesReceived == 1, "old tail");
+        old.Close();
+        using var next = await listener.AcceptTcpClientAsync();
+        await next.GetStream().WriteAsync(new byte[] { 2, 10 }, 0, 2);
+        await UntilAsync(() => client.Inbox?.Count == 1, "auto");
+        Check(
+            client.CurrentSession!.Id != id
+                && client.Inbox!.TryRead(out var msg)
+                && msg!.Length == 1
+                && msg.Data[0] == 2,
+            "clean frame"
+        );
+        next.Close();
+        await UntilAsync(() => client.State == ConnectionState.Disconnected, "exhaustion");
+        Check(client.Statistics.ReconnectAttempts == 2 && attempts == 3, "budget");
+        foreach (bool dispose in new[] { true, false })
+        {
+            using var retry = new TcpSocketClient(
+                new TcpClientOptions(
+                    ep,
+                    reconnect: new ReconnectOptions(delay: TimeSpan.FromMilliseconds(100))
+                    {
+                        Unlimited = true,
+                        RetryInitial = true,
+                        Jitter = 0.1,
+                    }
+                ),
+                (_, _) => throw new SocketException()
+            );
+            var start = retry.ConnectAsync();
+            await UntilAsync(() => retry.State == ConnectionState.Reconnecting, "waiting");
+            if (dispose)
+                retry.Dispose();
+            await retry.StopAsync();
+            try
+            {
+                await start;
+                throw new Exception("retry stopped");
+            }
+            catch (OperationCanceledException) { }
+            Check(retry.Statistics.ReconnectAttempts == 0, "stop backoff");
+        }
+    }
+
+    /// <summary>
+    /// 验证保留心跳响应、业务请求隔离和连续失败阈值
+    /// </summary>
+    /// <param name="listener">本地监听器</param>
+    /// <returns>心跳验收任务</returns>
+    private static async Task CheckHeartbeatAsync(TcpListener listener)
+    {
+        using var client = new TcpSocketClient(
+            new TcpClientOptions(
+                (IPEndPoint)listener.LocalEndpoint,
+                decoderFactory: () => new FixedLengthFrameDecoder(1)
+            )
+            {
+                Heartbeat = new HeartbeatOptions(
+                    new byte[] { 100 },
+                    e => e.Data[0] == 101,
+                    TimeSpan.FromMilliseconds(100),
+                    TimeSpan.FromMilliseconds(200),
+                    2
+                ),
+            }
+        );
+        int failures = 0;
+        client.Diagnostic += (_, e) =>
+        {
+            if (e.Error.Error == CommunicationError.Heartbeat)
+                Interlocked.Increment(ref failures);
+        };
+        await client.ConnectAsync();
+        using var peer = await listener.AcceptTcpClientAsync();
+        var stream = peer.GetStream();
+        var request = client.RequestAsync(new byte[] { 1 }, _ => true, TimeSpan.FromSeconds(3));
+        Check(
+            (await ReadAsync(stream, 2)).OrderBy(x => x).SequenceEqual(new byte[] { 1, 100 }),
+            "probe"
+        );
+        await stream.WriteAsync(new byte[] { 101, 2 }, 0, 2);
+        Check((await request).Data[0] == 2, "reserved response");
+        Check((await ReadAsync(stream, 2)).All(b => b == 100), "heartbeat threshold");
+        await UntilAsync(() => Volatile.Read(ref failures) == 1, "heartbeat failure");
+        Check(client.State == ConnectionState.Faulted, "heartbeat closed");
+        await client.StopAsync();
+    }
+    #endregion
+
+    #region 嵌套类型
+    /// <summary>
+    /// 模拟违反消费约定的外部解码器
+    /// </summary>
+    private sealed class InvalidDecoder : IFrameDecoder
+    {
+        #region Override IFrameDecoder
+        /// <inheritdoc />
+        public bool TryDecode(
+            ArraySegment<byte> buffer,
+            out int consumed,
+            out ArraySegment<byte> frame
+        )
+        {
+            consumed = 1;
+            frame = new ArraySegment<byte>(new byte[1]);
+            return true;
+        }
+        #endregion
     }
     #endregion
 }

@@ -27,7 +27,7 @@ public sealed class TcpSocketServer : ITcpServer
     public event EventHandler<SessionEventArgs>? SessionClosed;
 
     /// <summary>
-    /// 任一会话读到原始块时触发，携带原会话标识
+    /// 任一会话读到完整帧时触发，携带原会话标识
     /// </summary>
     public event EventHandler<DataReceivedEventArgs>? DataReceived;
 
@@ -66,7 +66,7 @@ public sealed class TcpSocketServer : ITcpServer
     public IPEndPoint? LocalEndPoint => _binding.Local;
 
     /// <inheritdoc />
-    public SocketStatistics Statistics => _traffic.Snapshot;
+    public SocketStatistics Statistics => _traffic.Capture(null, SessionCount);
 
     /// <inheritdoc />
     public IReadOnlyList<ITcpSession> Sessions
@@ -100,8 +100,8 @@ public sealed class TcpSocketServer : ITcpServer
     public TcpSocketServer(TcpServerOptions options)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
-        if (options.DecoderFactory != null)
-            throw new NotSupportedException("当前仅支持原始字节块。");
+        if (options.Messages == null)
+            throw new ArgumentException("缺少消息策略。", nameof(options));
         _binding = new BoundEndpoint(
             args => Callbacks.Raise(this, StateChanged, args, Failure),
             Failure
@@ -287,7 +287,7 @@ public sealed class TcpSocketServer : ITcpServer
                         )
                         {
                             accepted.NoDelay = true;
-                            var session = new TcpSession(accepted, _options.Queue, _traffic);
+                            var session = new TcpSession(accepted, _options, _traffic);
                             _sessions.Add(session.Info.Id, session);
                             var task = Task.Run(() => session.RunAsync(this));
                             _running.Add(task);
@@ -387,7 +387,7 @@ public sealed class TcpSocketServer : ITcpServer
         );
 
     /// <summary>
-    /// 转发单会话的原始块
+    /// 转发单会话的完整帧
     /// </summary>
     /// <param name="args">独立数据快照</param>
     internal void Received(DataReceivedEventArgs args) =>

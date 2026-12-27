@@ -9,6 +9,51 @@ public sealed class SocketStatistics
 {
     #region Prop
     /// <summary>
+    /// 等待发送的消息数，含候位区，不含写入中的消息
+    /// </summary>
+    public long SendQueueLength { get; internal init; }
+
+    /// <summary>
+    /// 完整接收帧或数据报数量
+    /// </summary>
+    public long MessagesReceived { get; internal init; }
+
+    /// <summary>
+    /// 写入失败或结果未知的次数
+    /// </summary>
+    public long SendFailures { get; internal init; }
+
+    /// <summary>
+    /// 接收或解码故障次数
+    /// </summary>
+    public long ReceiveErrors { get; internal init; }
+
+    /// <summary>
+    /// 实际发起的自动重连次数
+    /// </summary>
+    public long ReconnectAttempts { get; internal init; }
+
+    /// <summary>
+    /// 接收队列因容量不足丢弃的帧数
+    /// </summary>
+    public long DroppedMessages { get; internal init; }
+
+    /// <summary>
+    /// 当前接收队列消息数
+    /// </summary>
+    public long ReceiveQueueLength { get; internal init; }
+
+    /// <summary>
+    /// 当前连接的持续时间，非活动连接及汇总统计为零
+    /// </summary>
+    public TimeSpan ConnectedDuration { get; internal init; }
+
+    /// <summary>
+    /// 当前在线的 TCP 客户端数量
+    /// </summary>
+    public int ClientCount { get; internal init; }
+
+    /// <summary>
     /// 本地套接字累计接受的字节数
     /// </summary>
     public long BytesSent { get; }

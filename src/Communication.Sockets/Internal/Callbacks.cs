@@ -32,10 +32,10 @@ internal static class Callbacks
             {
                 handler(sender, args);
             }
-            catch (Exception ex)
+            catch (Exception)
             {
                 report?.Invoke(
-                    new CommunicationException(CommunicationError.Callback, "事件订阅者异常。", ex)
+                    new CommunicationException(CommunicationError.Callback, "事件订阅者异常。")
                 );
             }
         }

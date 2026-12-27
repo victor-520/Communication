@@ -1,12 +1,12 @@
 # 公共 API 设计
 
-P3 已实现 [TcpSocketClient](../src/Communication.Sockets/Tcp/TcpSocketClient.cs)、[TcpSocketServer](../src/Communication.Sockets/Tcp/TcpSocketServer.cs)、[TcpSession](../src/Communication.Sockets/Tcp/TcpSession.cs) 和 [UdpEndpoint](../src/Communication.Sockets/Udp/UdpEndpoint.cs)。分帧仍是预留契约。
+P4 已扩展 [TcpSocketClient](../src/Communication.Sockets/Tcp/TcpSocketClient.cs)、[TcpSocketServer](../src/Communication.Sockets/Tcp/TcpSocketServer.cs)、[TcpSession](../src/Communication.Sockets/Tcp/TcpSession.cs) 和 [UdpEndpoint](../src/Communication.Sockets/Udp/UdpEndpoint.cs)。TCP 的请求响应和队列入口由具体类型提供，保留原接口。
 
 ## 使用入口
 
 | 类型 | 启动成功的条件 | 收发方式 |
 | --- | --- | --- |
-| ITcpClient | StartAsync 完成首次连接，CurrentSession 非空 | SendAsync 绑定调用时的连接，DataReceived 交付原始字节块 |
+| ITcpClient | StartAsync 完成首次连接，CurrentSession 非空 | SendAsync 绑定调用时的连接，DataReceived 交付完整帧，默认按原始块交付 |
 | ITcpServer | StartAsync 完成监听，LocalEndPoint 反映实际端口 | SessionOpened 中订阅会话事件。通过 Sessions 快照选择会话，移除后触发 SessionClosed |
 | ITcpSession | 由服务端创建并持有，Info 终生不变 | SendAsync 定向发送，DataReceived 接收，StopAsync 永久关闭此会话 |
 | IUdpEndpoint | StartAsync 完成本地绑定 | SendAsync 每次提供目标地址，每次 DataReceived 含来源和一个完整数据报 |
@@ -80,7 +80,8 @@ stateDiagram-v2
     Connecting --> Connected
     Connecting --> Disconnected: 启动取消
     Connecting --> Faulted: 超时或连接失败
-    Connected --> Reconnecting: 手动替换
+    Connected --> Reconnecting: 主动替换或启用掉线恢复
+    Connecting --> Reconnecting: 启用首次失败重试
     Disconnected --> Reconnecting: 手动重连
     Reconnecting --> Connected
     Reconnecting --> Faulted
@@ -99,7 +100,7 @@ stateDiagram-v2
 
 - 任意状态均可 Dispose，立即进入 Disposed 并请求关闭，不等待订阅者。此后重复释放安全，启动和发送抛 ObjectDisposedException，仍可调用 StopAsync 等待退出。
 - 已连接时 ConnectAsync 直接成功。处于建连、重连或停止过程中再次启动或重连抛 InvalidOperationException。重复停止等待同一轮清理，令牌只取消等待。主动停止可打断建连和手动重连。
-- 手动重连先撤销原会话，等旧收发及同步通知退出，再按 ConnectTimeout 建立新连接。启动令牌只控制建连。首次成功后不会自动重试。传入非零 MaxAttempts 或 DecoderFactory 时，P2 构造客户端抛 NotSupportedException。
+- 手动重连先撤销原会话，等旧收发及同步通知退出，再按 ConnectTimeout 建立新连接。启动令牌控制首次成功前的建连和退避。成功后使用 DisconnectAsync 或 Dispose 终止自动恢复。
 - 每次退出 Connected 触发一次 Disconnected，参数是原 SessionId 和状态变化快照，包括手动替换、停止、故障和释放。该通知意味着会话不可用，等待完整退出用 StopAsync。
 - TcpClientOptions 可使用 IPEndPoint 或主机名与端口。NoDelay 默认开启，KeepAlive 默认关闭。使用主机名时读取配置的 RemoteEndPoint 抛 InvalidOperationException，连接后从客户端的 LocalEndPoint、RemoteEndPoint 或 CurrentSession 读取实际地址。
 
@@ -125,11 +126,64 @@ stateDiagram-v2
 
 DataReceivedEventArgs 构造时复制数据，每次读取 Data 再返回独立副本，可持有和修改。高频处理建议每次回调只取一次。地址在输入和输出时均深复制。TCP 通知携带非空 SessionId，UDP 使用 null。UDP 截断须报告接收故障并丢弃该报，禁止拼接相邻数据报。
 
-未配置 DecoderFactory 时，TCP 按原始块通知，块边界没有协议含义。以下为 P4 计划。配置后，每个新会话调用一次工厂。工厂可能并发调用，须返回全新非空实例。同一个 IFrameDecoder 只会串行调用。
+未配置 DecoderFactory 时，TCP 按原始块通知，块边界没有协议含义。配置后，每个新会话调用一次工厂。工厂可能并发调用，须返回全新非空实例。同一个 IFrameDecoder 只会串行调用。
 
 1. TryDecode 临时借用 ArraySegment，禁止修改或保留。返回 false 时 consumed 为零、frame 为默认值，保留输入等待后续字节。
 2. 返回 true 时 consumed 在 1 到输入长度之间，frame 必须是本次已消费前缀内的切片。先复制有效载荷，再移除前缀并继续解析余下字节。
-3. 格式错误、工厂失败、违反消费约束、缓存达到上限仍需更多数据或断开时残帧均产生 Decode 诊断，结束该会话。默认缓存上限 1 MiB，按未解析数据计，原始块模式不使用该缓存。
+3. 格式错误、工厂失败、违反消费约束、缓存达到上限仍需更多数据或远端正常关闭时残帧均产生 Decode 诊断，结束该会话。默认缓存上限 1 MiB，按未解析数据计。主动停止直接丢弃尾帧，远端正常关闭且还有残帧时报告 Decode。
+
+### 分帧器和转换
+
+在使用 IPEndPoint 构造 TcpClientOptions 或 TcpServerOptions 时传入 decoderFactory。主机名客户端也可用对象初始化器设置 DecoderFactory。两端均可初始化 Messages。MaxBufferedBytes 和 MessageOptions.MaxFrameLength 取较小值限制整帧，包括报文头和结束符。大帧须同时满足两项。DeliverEmpty 默认开启，关闭时消费但不投递零载荷帧。
+
+| 分帧器 | 边界与交付 |
+| --- | --- |
+| RawFrameDecoder | 每次读取为一块，最多 16 KiB，可能更短。没有协议边界时不建议用于请求响应 |
+| DelimiterFrameDecoder | 传入非空 byte[]。CR、LF、CRLF 分别为 0D、0A、0D 0A。keepDelimiter 默认 false |
+| FixedLengthFrameDecoder | length 为正字节数，连续输入按此长度分组 |
+| LengthFieldFrameDecoder | 从 offset 读取 fieldLength 个无符号字节，宽度 1 到 8，默认大端。littleEndian 切换为小端。headerLength 默认是偏移加宽度 |
+| IFrameDecoder | 自定义实现遵守上述切片和消费契约，默认不捕获任何外部编码状态 |
+
+长度字段换算公式为 <code>总长 = 字段值 + adjustment + (includesHeader ? 0 : headerLength)</code>。总长必须覆盖头部且不超过 maxFrameLength。stripBytes 在零与头长之间，默认零。例如 2 字节大端载荷长度加正文可使用 <code>new LengthFieldFrameDecoder(0, 2, stripBytes: 2)</code>。
+
+Payload.Encode 和 DataReceivedEventArgs.GetText 默认 UTF-8，可指定 Encoding.ASCII 或其他 Encoding。完整帧及 UDP 各报独立解码。Raw 文本流对每个 SessionId 新建一个 Encoding.GetDecoder()，按顺序调用 Payload.DecodeBlock(decoder, e.Data)，正常结束可传入空数组及 flush 为 true，换连接必须丢弃旧 Decoder。严格 UTF-8 可指定 new UTF8Encoding(false, true)。GBK 由宿主提供编码实例，库不注册全局代码页。Payload.Hex 接受连续数字或完整字节间的空白，空输入返回空数组，半字节、0x 前缀和非法字符抛 FormatException。Payload.ToHex 输出空格分隔的大写文本。
+
+## 请求响应和主动上报
+
+以下仅演示本地模拟协议。对端以 CRLF 结束每帧，并为查询返回以 OK 开头的应答。
+
+~~~csharp
+using System;
+using Communication.Sockets;
+
+var options = new TcpClientOptions("127.0.0.1", 5000)
+{
+    DecoderFactory = () => new DelimiterFrameDecoder(Payload.Hex("0D 0A")),
+    Messages = new MessageOptions(receiveCapacity: 32),
+    Reconnect = new ReconnectOptions(3, TimeSpan.FromSeconds(1))
+    {
+        Exponential = true, MaxDelay = TimeSpan.FromSeconds(8),
+        StablePeriod = TimeSpan.FromSeconds(10), Jitter = 0.1
+    }
+};
+using var link = new TcpSocketClient(options);
+await link.ConnectAsync();
+var reply = await link.RequestAsync(Payload.Encode("QUERY\r\n"),
+    e => e.GetText().StartsWith("OK ", StringComparison.Ordinal), TimeSpan.FromSeconds(2));
+await link.DisconnectAsync();
+~~~
+
+- TcpSocketClient 和 TcpSession 均提供 RequestAsync(data, match, timeout, cancellationToken, correlationId)。服务端从 SessionOpened 的 e.Session 通过模式匹配取得 TcpSession。请求数组须包含协议头、长度及结束符，库不自动补齐。
+- 默认无流水号，串行候位。match 仅接受对应应答，须排除主动上报。关联协议在 MessageOptions.Correlation 中从帧提取 long?，上报返回 null。发送时传入同一 correlationId，支持乱序返回。在途重复编号拒绝，协议需避免在仍可能收到重复帧时复用编号。两种模式按会话选择。
+- 默认最多 64 条、合计 16 MiB 业务请求，含候位。通过 maxPendingRequests 和 maxRequestBytes 调整。未连接、容量不足或编号冲突抛 InvalidOperationException。请求期限含候位和发送，超时抛 TimeoutException，调用方取消抛 OperationCanceledException，断线或提交失败抛 CommunicationException。发送队列仍执行独立准入与发送期限。
+- 候位取消不关闭连接。请求已发出后超时或取消会关闭整个连接，包括并行请求，以隔离迟到应答。断线不保证远端未执行，库不会重发。匹配异常报告 Callback，当前帧进入上报路径。匹配成功默认仅完成请求，PublishResponses 为 true 时也走普通通知。
+- Inbox 在客户端离线时为空，每次连接重新获取。receiveCapacity 默认零，启用后先入队再触发普通事件。只消费队列时无需订阅事件。TryRead(out var frame) 按顺序取出，Count 查看深度，Clear 主动清空。达到条数或 receiveBytes（默认 16 MiB）时默认拒收新帧，DropOldest 为 true 时淘汰足够的旧帧。单帧超出字节预算只丢新帧。事件仍投递，断开清空旧队列。
+
+## 重连与心跳
+
+ReconnectOptions 默认关闭。maxAttempts 为额外尝试次数，Unlimited 为 true 时忽略次数。RetryInitial 默认 false，开启后 ConnectAsync 会等待首次成功、取消或预算耗尽。Delay 默认 1 秒，Exponential 默认 false，开启后每次翻倍。MaxDelay 同时限制基础间隔和扰动结果，Jitter 取 0 到 1。StablePeriod 默认零，设为正值可防止刚连上就断开时反复重置预算。每次连接独立使用 ConnectTimeout。StateChanged 通知 Reconnecting、Connected、Faulted 或 Disconnected，连续失败保持重连状态，可通过 Diagnostic 和统计观察各次尝试。
+
+KeepAlive 只配置 TCP 系统保活。应用层心跳默认关闭，显式配置 TcpClientOptions.Heartbeat = new HeartbeatOptions(packet, match, interval, timeout, failureLimit) 才会发送。首轮和后续轮次先等 interval，单轮 timeout 包含发送。保留的心跳响应优先消费，不进入业务匹配和普通通知，迟到的同类响应也不会交给业务。成功重置失败计数，连续达到 failureLimit（默认 1）报告 Heartbeat 并断开，是否恢复由 Reconnect 决定。仅在设备支持独立、安全且可与业务交错的探测指令时启用。相同探测应答无法区分轮次，若协议要求严格逐轮对应，请使用单次失败即断开的策略。
 
 ## 观察与故障
 
@@ -138,3 +192,5 @@ DataReceivedEventArgs 构造时复制数据，每次读取 Data 再返回独立�
 StateChanged 在状态提交后触发。SessionOpened 在首次会话读取前触发，SessionClosed 在移除后触发一次。通知在后台执行，不捕获调用方上下文，不持有内部状态锁。同一连接内数据通知有序，不同连接可并发。订阅者应快速返回，禁止在回调中同步等待停止或其他依赖本回调返回的任务。
 
 建连操作的底层失败通过 CommunicationException 返回，Error 区分环节，InnerException 保留原因。后台故障通过 Diagnostic 发布。逐个隔离普通订阅者同步异常并报告 Callback，继续后续订阅者。诊断订阅者异常不递归上报。异步回调返回后的异常由订阅者处理。
+
+SocketStatistics.MessagesReceived 含匹配响应、心跳及按策略忽略的空帧。SendFailures 统计 Failed 和 Unknown，ReceiveErrors 统计接收和解码错误。ReconnectAttempts 只计实际自动尝试。SendQueueLength 含候位、不含正在写入，ReceiveQueueLength 和 DroppedMessages 观察消费积压及溢出。ConnectedDuration 仅反映当前连接，ClientCount 在服务端为活动连接数。解码器、匹配器和事件处理异常使用固定说明，不附带业务异常或载荷。库无内置日志输出。

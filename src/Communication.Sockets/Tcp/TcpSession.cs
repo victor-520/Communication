@@ -12,6 +12,16 @@ namespace Communication.Sockets;
 public sealed class TcpSession : ITcpSession, IDisposable
 {
     #region Field
+    /// <summary>
+    /// 本次接入的解码与分发配置
+    /// </summary>
+    private readonly TcpServerOptions _options;
+
+    /// <summary>
+    /// 会话独占的消息路由
+    /// </summary>
+    private readonly MessageRouter _router;
+
     /// <inheritdoc />
     public event EventHandler<StateChangedEventArgs>? StateChanged;
 
@@ -56,11 +66,23 @@ public sealed class TcpSession : ITcpSession, IDisposable
 
 
     #region Prop
+    /// <summary>
+    /// 单连接的有界接收队列
+    /// </summary>
+    public ReceiveQueue Inbox => _router.Inbox;
+
     /// <inheritdoc />
     public SessionInfo Info { get; }
 
     /// <inheritdoc />
-    public SocketStatistics Statistics => _traffic.Snapshot;
+    public SocketStatistics Statistics
+    {
+        get
+        {
+            bool active = State == ConnectionState.Active;
+            return _traffic.Capture(active ? Info : null, active ? 1 : 0);
+        }
+    }
     private ConnectionState _state = ConnectionState.Active;
 
     /// <inheritdoc />
@@ -80,9 +102,9 @@ public sealed class TcpSession : ITcpSession, IDisposable
     /// 接管新连接，每次接入独立分配身份
     /// </summary>
     /// <param name="socket">新接入的连接</param>
-    /// <param name="options">每会话队列限制</param>
+    /// <param name="options">每会话收发与解码规则</param>
     /// <param name="total">服务端累计统计</param>
-    internal TcpSession(Socket socket, QueueOptions options, Traffic total)
+    internal TcpSession(Socket socket, TcpServerOptions options, Traffic total)
     {
         Info = new SessionInfo(
             Guid.NewGuid(),
@@ -92,7 +114,9 @@ public sealed class TcpSession : ITcpSession, IDisposable
         );
         _socket = socket;
         _traffic = new Traffic(total);
-        _queue = new SendQueue(socket, options, _traffic.Sent);
+        _options = options;
+        _queue = new SendQueue(socket, options.Queue, _traffic.Sent, traffic: _traffic);
+        _router = new MessageRouter(_queue, options.Messages, _traffic);
     }
     #endregion
 
@@ -113,7 +137,7 @@ public sealed class TcpSession : ITcpSession, IDisposable
             if (_state == ConnectionState.Active && !_stop.IsCancellationRequested)
             {
                 _stop.Cancel();
-                _queue.Close();
+                _router.Close();
             }
         }
         return SocketPlatform.WaitAsync(_done.Task, cancellationToken);
@@ -128,6 +152,26 @@ public sealed class TcpSession : ITcpSession, IDisposable
     public void Dispose() => _ = StopAsync();
     #endregion
 
+
+    #region 请求响应
+
+    /// <summary>
+    /// 发送一次请求并等待对应的完整响应，已提交后取消或超时会关闭本连接
+    /// </summary>
+    /// <param name="data">已按协议编码的请求</param>
+    /// <param name="match">响应判定条件</param>
+    /// <param name="timeout">含排队时间的总期限</param>
+    /// <param name="cancellationToken">本次请求的取消令牌</param>
+    /// <param name="correlationId">有关联策略时必须提供唯一流水号</param>
+    /// <returns>成功匹配的响应快照</returns>
+    public Task<DataReceivedEventArgs> RequestAsync(
+        byte[] data,
+        Func<DataReceivedEventArgs, bool> match,
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default,
+        long? correlationId = null
+    ) => _router.RequestAsync(data, match, timeout, cancellationToken, correlationId);
+    #endregion
 
     #region 会话运行
     /// <summary>
@@ -156,6 +200,10 @@ public sealed class TcpSession : ITcpSession, IDisposable
                         Callbacks.Raise(this, DataReceived, args, Report);
                         owner.Received(args);
                     },
+                    _router,
+                    _options.DecoderFactory,
+                    Math.Min(_options.MaxBufferedBytes, _options.Messages.MaxFrameLength),
+                    Report,
                     _stop.Token
                 )
                 .ConfigureAwait(false);
@@ -166,7 +214,7 @@ public sealed class TcpSession : ITcpSession, IDisposable
         }
         finally
         {
-            _queue.Close();
+            _router.Close();
             lock (_gate)
             {
                 if (_stop.IsCancellationRequested)
@@ -174,6 +222,11 @@ public sealed class TcpSession : ITcpSession, IDisposable
                 _state = error == null ? ConnectionState.Stopped : ConnectionState.Faulted;
                 _stop.Dispose();
             }
+            if (
+                error != null
+                && error is not CommunicationException { Error: CommunicationError.Send }
+            )
+                _traffic.ReceiveErrors();
             owner.Remove(this);
             if (error != null)
                 Report(

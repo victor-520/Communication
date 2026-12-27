@@ -10,6 +10,11 @@ public sealed class TcpClientOptions
 {
     #region Prop
     /// <summary>
+    /// 应用层探测，默认关闭
+    /// </summary>
+    public HeartbeatOptions? Heartbeat { get; init; }
+
+    /// <summary>
     /// 建连时解析的主机名或 IP 字符串
     /// </summary>
     public string Host { get; } = string.Empty;
@@ -51,19 +56,24 @@ public sealed class TcpClientOptions
     public TimeSpan ConnectTimeout { get; }
 
     /// <summary>
-    /// 首次成功连接后的掉线恢复策略，省略时禁用
+    /// 自动重连策略，省略时禁用
     /// </summary>
-    public ReconnectOptions Reconnect { get; }
+    public ReconnectOptions Reconnect { get; init; }
 
     /// <summary>
     /// 每个新会话须创建独立解码器，省略时按字节块通知
     /// </summary>
-    public Func<IFrameDecoder>? DecoderFactory { get; }
+    public Func<IFrameDecoder>? DecoderFactory { get; init; }
 
     /// <summary>
     /// 每会话待解析缓存上限，单位为字节，须为正数，默认 1 MiB
     /// </summary>
     public int MaxBufferedBytes { get; }
+
+    /// <summary>
+    /// 各连接独立使用的消息策略
+    /// </summary>
+    public MessageOptions Messages { get; init; } = new();
     #endregion
 
 
@@ -74,7 +84,7 @@ public sealed class TcpClientOptions
     /// <param name="remoteEndPoint">远端地址，端口须非零</param>
     /// <param name="queue">各发送通道的队列策略，省略时使用默认策略</param>
     /// <param name="connectTimeout">首次连接与每次重连各自的期限，范围为 1 至 2147483647 毫秒，默认 10 秒</param>
-    /// <param name="reconnect">首次成功连接后的掉线恢复策略，省略时禁用</param>
+    /// <param name="reconnect">自动重连策略，省略时禁用</param>
     /// <param name="decoderFactory">每个新会话须创建独立解码器，省略时按字节块通知</param>
     /// <param name="maxBufferedBytes">每会话待解析缓存上限，单位为字节，须为正数，默认 1 MiB</param>
     /// <param name="noDelay">是否禁用 Nagle 算法</param>

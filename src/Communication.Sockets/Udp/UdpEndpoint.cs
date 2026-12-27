@@ -127,8 +127,12 @@ public sealed class UdpEndpoint : IUdpEndpoint
     /// 报告端点故障并隔离诊断订阅者
     /// </summary>
     /// <param name="error">通信故障</param>
-    private void Failure(CommunicationException error) =>
+    private void Failure(CommunicationException error)
+    {
+        if (error.Error == CommunicationError.Receive)
+            _traffic.ReceiveErrors();
         Callbacks.Raise(this, Diagnostic, new DiagnosticEventArgs(error));
+    }
     #endregion
 
 
@@ -249,7 +253,7 @@ public sealed class UdpEndpoint : IUdpEndpoint
     private void Configure(Socket socket)
     {
         SocketPlatform.ConfigureDatagram(socket, _options);
-        _queue = new SendQueue(socket, _options.Queue, _traffic.Sent, Failure);
+        _queue = new SendQueue(socket, _options.Queue, _traffic.Sent, Failure, _traffic);
     }
 
     /// <summary>
@@ -311,6 +315,7 @@ public sealed class UdpEndpoint : IUdpEndpoint
                     );
                     continue;
                 }
+                _traffic.MessagesReceived();
                 Callbacks.Raise(
                     this,
                     DataReceived,
