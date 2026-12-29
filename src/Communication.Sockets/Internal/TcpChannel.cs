@@ -22,7 +22,8 @@ internal static class TcpChannel
     /// <param name="dispatch">接收事件入口</param>
     /// <param name="router">会话请求及消息入口</param>
     /// <param name="factory">每次连接调用一次的分帧工厂</param>
-    /// <param name="limit">单帧及待解析缓存的共同上限</param>
+    /// <param name="limit">待解析缓存上限</param>
+    /// <param name="messages">每会话的分帧期限及长度约束</param>
     /// <param name="report">会话诊断入口</param>
     /// <param name="token">本次停止令牌</param>
     /// <returns>两个循环和所有发送请求退出的任务</returns>
@@ -36,6 +37,7 @@ internal static class TcpChannel
         MessageRouter router,
         Func<IFrameDecoder>? factory,
         int limit,
+        MessageOptions messages,
         Action<CommunicationException> report,
         CancellationToken token
     )
@@ -52,7 +54,8 @@ internal static class TcpChannel
             dispatch,
             router,
             factory,
-            limit,
+            Math.Min(limit, messages.MaxFrameLength),
+            messages,
             report,
             token
         );
@@ -91,6 +94,7 @@ internal static class TcpChannel
     /// <param name="router">会话请求及消息入口</param>
     /// <param name="factory">每次连接调用一次的分帧工厂</param>
     /// <param name="limit">单帧及待解析缓存的共同上限</param>
+    /// <param name="messages">每会话的分帧期限及长度约束</param>
     /// <param name="report">会话诊断入口</param>
     /// <param name="token">本次停止令牌</param>
     /// <returns>读端退出任务</returns>
@@ -103,6 +107,7 @@ internal static class TcpChannel
         MessageRouter router,
         Func<IFrameDecoder>? factory,
         int limit,
+        MessageOptions messages,
         Action<CommunicationException> report,
         CancellationToken token
     )
@@ -119,23 +124,37 @@ internal static class TcpChannel
         {
             throw InvalidFrame();
         }
+        using var deadline =
+            messages.FrameIdleTimeout.HasValue || messages.FrameAssemblyTimeout.HasValue
+                ? new FrameDeadline(messages, router)
+                : null;
         var buffer = new byte[Math.Min(limit, 16384)];
         int end = 0;
         var remote = info.RemoteEndPoint;
         while (!token.IsCancellationRequested)
         {
-            int count = await SocketPlatform
-                .ReceiveAsync(
-                    socket,
-                    new ArraySegment<byte>(buffer, end, Math.Min(16384, buffer.Length - end))
-                )
-                .ConfigureAwait(false);
+            int count;
+            try
+            {
+                count = await SocketPlatform
+                    .ReceiveAsync(
+                        socket,
+                        new ArraySegment<byte>(buffer, end, Math.Min(16384, buffer.Length - end))
+                    )
+                    .ConfigureAwait(false);
+            }
+            finally
+            {
+                // 定时关闭套接字在不同框架上可能表现为 EOF 或读取异常。
+                deadline?.EndRead();
+            }
             if (count == 0)
             {
                 if (end != 0)
                     throw InvalidFrame();
                 return;
             }
+            bool newFrame = end == 0;
             traffic.Received(count);
             end += count;
             int start = 0;
@@ -185,6 +204,8 @@ internal static class TcpChannel
             }
             // 每轮只移动未完成的尾帧，长帧按倍数扩容。
             end -= start;
+            if (end > 0)
+                deadline?.Arm(newFrame || start != 0, end);
             if (end > 0 && start != 0)
                 Buffer.BlockCopy(buffer, start, buffer, 0, end);
             if (end == buffer.Length)

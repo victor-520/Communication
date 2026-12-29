@@ -8,6 +8,34 @@ namespace Communication.Sockets;
 public sealed class MessageOptions
 {
     #region Prop
+    private readonly TimeSpan? _frameIdleTimeout;
+
+    /// <summary>
+    /// 残帧等待下一批字节的最长间隔，每次收到数据重新计时。默认 null 表示关闭，启用范围为 1 至 2147483647 毫秒，超时断开当前会话
+    /// </summary>
+    public TimeSpan? FrameIdleTimeout
+    {
+        get => _frameIdleTimeout;
+        init =>
+            _frameIdleTimeout = value.HasValue
+                ? Guard.Duration(value.Value, nameof(FrameIdleTimeout))
+                : null;
+    }
+
+    private readonly TimeSpan? _frameAssemblyTimeout;
+
+    /// <summary>
+    /// 从收到首批字节到收齐整帧的总期限，后续数据不延长期限。默认 null 表示关闭，启用范围为 1 至 2147483647 毫秒，超时断开当前会话
+    /// </summary>
+    public TimeSpan? FrameAssemblyTimeout
+    {
+        get => _frameAssemblyTimeout;
+        init =>
+            _frameAssemblyTimeout = value.HasValue
+                ? Guard.Duration(value.Value, nameof(FrameAssemblyTimeout))
+                : null;
+    }
+
     /// <summary>
     /// 含协议头和结束符的最大帧长，同时受待解析缓存上限约束
     /// </summary>

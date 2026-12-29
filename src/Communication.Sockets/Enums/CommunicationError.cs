@@ -44,4 +44,14 @@ public enum CommunicationError
     /// 应用层心跳连续失败
     /// </summary>
     Heartbeat = 7,
+
+    /// <summary>
+    /// 残帧在指定间隔内没有收到新字节
+    /// </summary>
+    FrameIdleTimeout = 8,
+
+    /// <summary>
+    /// 从收到首批字节起未在总期限内收齐整帧
+    /// </summary>
+    FrameAssemblyTimeout = 9,
 }

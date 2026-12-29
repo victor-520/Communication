@@ -210,7 +210,8 @@ public sealed class TcpSession : ITcpSession, IDisposable
                     },
                     _router,
                     _options.DecoderFactory,
-                    Math.Min(_options.MaxBufferedBytes, _options.Messages.MaxFrameLength),
+                    _options.MaxBufferedBytes,
+                    _options.Messages,
                     Report,
                     _stop.Token
                 )

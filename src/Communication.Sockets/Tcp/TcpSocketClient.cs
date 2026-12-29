@@ -413,7 +413,8 @@ public sealed class TcpSocketClient : ITcpClient
                         args => Notify(DataReceived, args, info.Id),
                         router,
                         _options.DecoderFactory,
-                        Math.Min(_options.MaxBufferedBytes, _options.Messages.MaxFrameLength),
+                        _options.MaxBufferedBytes,
+                        _options.Messages,
                         failure => Report(failure, info.Id),
                         generation.Token
                     )
@@ -479,6 +480,8 @@ public sealed class TcpSocketClient : ITcpClient
                                 && failure.Error
                                     is CommunicationError.Receive
                                         or CommunicationError.Decode
+                                        or CommunicationError.FrameIdleTimeout
+                                        or CommunicationError.FrameAssemblyTimeout
                             )
                                 _traffic.ReceiveErrors();
                             Schedule(() => Report(failure, info?.Id));

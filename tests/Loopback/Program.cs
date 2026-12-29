@@ -49,10 +49,13 @@ internal static class Program
         Console.WriteLine("P4 frames");
         CheckDecoders();
         await CheckFramingAsync();
+        Console.WriteLine("S01 frame deadlines");
+        await CheckFrameDeadlinesAsync();
         var local = new TcpListener(IPAddress.Loopback, 0);
         local.Start();
         try
         {
+            await CheckFrameReconnectAsync(local);
             Console.WriteLine("P4 requests");
             await CheckRequestsAsync(local);
             Console.WriteLine("P4 reconnect");
@@ -1352,6 +1355,273 @@ internal static class Program
     }
     #endregion
 
+    #region 半包期限
+    /// <summary>
+    /// 核验配置边界、完整帧、合法拆包、跨会话隔离及两种超时
+    /// </summary>
+    /// <returns>各协议回环检查的完成任务</returns>
+    private static async Task CheckFrameDeadlinesAsync()
+    {
+        var defaults = new MessageOptions();
+        Check(
+            defaults.FrameIdleTimeout == null && defaults.FrameAssemblyTimeout == null,
+            "disabled"
+        );
+        foreach (
+            var value in new[]
+            {
+                TimeSpan.Zero,
+                TimeSpan.FromTicks(-1),
+                TimeSpan.FromTicks(9999),
+                TimeSpan.FromMilliseconds(int.MaxValue) + TimeSpan.FromTicks(1),
+            }
+        )
+        {
+            foreach (bool idle in new[] { true, false })
+            {
+                try
+                {
+                    _ = idle
+                        ? new MessageOptions { FrameIdleTimeout = value }
+                        : new MessageOptions { FrameAssemblyTimeout = value };
+                    throw new InvalidOperationException("invalid frame timeout accepted");
+                }
+                catch (ArgumentOutOfRangeException ex)
+                {
+                    Check(
+                        ex.ParamName == (idle ? "FrameIdleTimeout" : "FrameAssemblyTimeout"),
+                        "timeout parameter"
+                    );
+                }
+            }
+        }
+        _ = new MessageOptions
+        {
+            FrameIdleTimeout = TimeSpan.FromMilliseconds(1),
+            FrameAssemblyTimeout = TimeSpan.FromMilliseconds(int.MaxValue),
+        };
+        var ep = new IPEndPoint(IPAddress.Loopback, 0);
+        using var server = new TcpSocketServer(
+            new TcpServerOptions(
+                ep,
+                decoderFactory: () => new DelimiterFrameDecoder(new byte[] { 13, 10 })
+            )
+            {
+                Messages = new MessageOptions
+                {
+                    FrameIdleTimeout = TimeSpan.FromMilliseconds(300),
+                    FrameAssemblyTimeout = TimeSpan.FromMilliseconds(650),
+                },
+            }
+        );
+        var frames = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var errors = new System.Collections.Concurrent.ConcurrentQueue<DiagnosticEventArgs>();
+        server.Diagnostic += (_, e) => errors.Enqueue(e);
+        server.DataReceived += (_, e) => frames.Enqueue(e.GetText());
+        await server.StartAsync();
+        using var a = new TcpClient();
+        using var b = new TcpClient();
+        await a.ConnectAsync(ep.Address, server.LocalEndPoint!.Port);
+        await UntilAsync(() => server.SessionCount == 1, "idle session");
+        var first = server.Sessions.Single();
+        await b.ConnectAsync(ep.Address, server.LocalEndPoint.Port);
+        await UntilAsync(() => server.SessionCount == 2, "second session");
+        var second = server.Sessions.Single(x => x.Info.Id != first.Info.Id);
+        await a.GetStream().WriteAsync(Payload.Encode("a\r"), 0, 2);
+        await UntilAsync(() => first.Statistics.BytesReceived == 2, "pending delimiter");
+        await a.GetStream().WriteAsync(Payload.Encode("\nb\r\nc\r"), 0, 6);
+        await UntilAsync(() => errors.Count == 1, "idle tail");
+        Check(
+            frames.SequenceEqual(new[] { "a", "b" })
+                && errors.Single().SessionId == first.Info.Id
+                && errors.Single().Error.Error == CommunicationError.FrameIdleTimeout,
+            "idle isolation"
+        );
+        await Task.Delay(750);
+        await b.GetStream().WriteAsync(Payload.Encode("d\r\n"), 0, 3);
+        await UntilAsync(() => frames.Count == 3, "idle survivor");
+        for (int i = 0; i < 20 && errors.Count == 1; i++)
+        {
+            try
+            {
+                await b.GetStream().WriteAsync(new byte[] { 1 }, 0, 1);
+            }
+            catch (System.IO.IOException)
+            {
+                break;
+            }
+            await Task.Delay(70);
+        }
+        await UntilAsync(() => errors.Count == 2, "slow frame");
+        Check(
+            errors.Last().SessionId == second.Info.Id
+                && errors.Last().Error.Error == CommunicationError.FrameAssemblyTimeout
+                && second.Statistics.BytesReceived > 7
+                && frames.Last() == "d",
+            "assembly limit"
+        );
+        await server.StopAsync();
+        await CheckFrameRacesAsync();
+        await CheckFrameReleaseAsync();
+    }
+
+    /// <summary>
+    /// 在期限附近提交尾段或关闭会话，只允许一次交付或一次超时
+    /// </summary>
+    /// <returns>各竞争场景的完成任务</returns>
+    private static async Task CheckFrameRacesAsync()
+    {
+        for (int i = 0; i < 12; i++)
+        {
+            using var server = new TcpSocketServer(
+                new TcpServerOptions(
+                    new IPEndPoint(IPAddress.Loopback, 0),
+                    decoderFactory: () => new LengthFieldFrameDecoder(0, 1)
+                )
+                {
+                    Messages = new MessageOptions
+                    {
+                        FrameAssemblyTimeout = TimeSpan.FromMilliseconds(60),
+                    },
+                }
+            );
+            int frames = 0,
+                errors = 0,
+                unexpected = 0;
+            server.DataReceived += (_, _) => Interlocked.Increment(ref frames);
+            server.Diagnostic += (_, e) =>
+            {
+                if (e.Error.Error != CommunicationError.FrameAssemblyTimeout)
+                    Interlocked.Increment(ref unexpected);
+                Interlocked.Increment(ref errors);
+            };
+            await server.StartAsync();
+            using var peer = new TcpClient();
+            await peer.ConnectAsync(IPAddress.Loopback, server.LocalEndPoint!.Port);
+            await UntilAsync(() => server.SessionCount == 1, "race session");
+            var session = (TcpSession)server.Sessions.Single();
+            await peer.GetStream().WriteAsync(new byte[] { 1 }, 0, 1);
+            await UntilAsync(() => session.Statistics.BytesReceived == 1, "length header");
+            await Task.Delay(45 + i / 4 * 10);
+            switch (i % 4)
+            {
+                case 0:
+                    try
+                    {
+                        await peer.GetStream().WriteAsync(new byte[] { 9 }, 0, 1);
+                    }
+                    catch (System.IO.IOException) { }
+                    await UntilAsync(() => frames + errors > 0, "last byte race");
+                    await Task.Delay(90);
+                    Check(frames + errors == 1, "exclusive frame outcome");
+                    break;
+                case 1:
+                    await server.DisconnectAsync(session.Info.Id);
+                    break;
+                case 2:
+                    await server.StopAsync();
+                    break;
+                default:
+                    session.Dispose();
+                    break;
+            }
+            await server.StopAsync();
+            Check(errors <= 1 && unexpected == 0 && (i % 4 == 0 || frames == 0), "close race");
+        }
+    }
+
+    /// <summary>
+    /// 重复超时并验证退出的有状态解码器可回收
+    /// </summary>
+    /// <returns>会话排空及弱引用检查任务</returns>
+    private static async Task CheckFrameReleaseAsync()
+    {
+        var decoders = new System.Collections.Concurrent.ConcurrentQueue<WeakReference>();
+        using var server = new TcpSocketServer(
+            new TcpServerOptions(
+                new IPEndPoint(IPAddress.Loopback, 0),
+                decoderFactory: () =>
+                {
+                    var decoder = new PendingDecoder();
+                    decoders.Enqueue(new WeakReference(decoder));
+                    return decoder;
+                }
+            )
+            {
+                Messages = new MessageOptions { FrameIdleTimeout = TimeSpan.FromMilliseconds(20) },
+            }
+        );
+        int expired = 0;
+        server.Diagnostic += (_, e) =>
+        {
+            if (e.Error.Error == CommunicationError.FrameIdleTimeout)
+                Interlocked.Increment(ref expired);
+        };
+        await server.StartAsync();
+        for (int i = 1; i <= 128; i++)
+        {
+            using var peer = new TcpClient();
+            await peer.ConnectAsync(IPAddress.Loopback, server.LocalEndPoint!.Port);
+            await peer.GetStream().WriteAsync(new byte[] { 1 }, 0, 1);
+            await UntilAsync(() => Volatile.Read(ref expired) == i, "repeat timeout");
+        }
+        await server.StopAsync();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        Check(
+            server.SessionCount == 0
+                && server.Statistics.ReceiveErrors == 128
+                && decoders.Count == 128
+                && decoders.Count(x => x.IsAlive) <= 1,
+            "release decoders"
+        );
+    }
+
+    /// <summary>
+    /// 验证超时重连后首帧不继承旧字节，空闲时旧期限不会关闭新连接
+    /// </summary>
+    /// <param name="listener">独占的回环监听器</param>
+    /// <returns>重连及新连接收包的完成任务</returns>
+    private static async Task CheckFrameReconnectAsync(TcpListener listener)
+    {
+        using var client = new TcpSocketClient(
+            new TcpClientOptions(
+                (IPEndPoint)listener.LocalEndpoint,
+                reconnect: new ReconnectOptions(1, TimeSpan.FromMilliseconds(20)),
+                decoderFactory: () => new FixedLengthFrameDecoder(2)
+            )
+            {
+                Messages = new MessageOptions(receiveCapacity: 1)
+                {
+                    FrameIdleTimeout = TimeSpan.FromMilliseconds(150),
+                },
+            }
+        );
+        var errors = new System.Collections.Concurrent.ConcurrentQueue<DiagnosticEventArgs>();
+        client.Diagnostic += (_, e) => errors.Enqueue(e);
+        await client.ConnectAsync();
+        using var old = await listener.AcceptTcpClientAsync();
+        var id = client.CurrentSession!.Id;
+        await old.GetStream().WriteAsync(new byte[] { 1 }, 0, 1);
+        await UntilAsync(() => errors.Count == 1, "client timeout");
+        using var next = await listener.AcceptTcpClientAsync();
+        await next.GetStream().WriteAsync(new byte[] { 2, 3 }, 0, 2);
+        await UntilAsync(() => client.Inbox?.Count == 1, "fresh frame");
+        await Task.Delay(350);
+        Check(
+            client.CurrentSession!.Id != id
+                && errors.Single().SessionId == id
+                && errors.Single().Error.Error == CommunicationError.FrameIdleTimeout
+                && client.Statistics.ReceiveErrors == 1
+                && client.Inbox!.TryRead(out var msg)
+                && msg!.Data.SequenceEqual(new byte[] { 2, 3 }),
+            "fresh generation"
+        );
+        await client.DisconnectAsync();
+    }
+    #endregion
+
     #region 应答竞争
     /// <summary>
     /// 验证主动上报、串行候位、迟到隔离、取消竞争及乱序关联
@@ -1675,6 +1945,36 @@ internal static class Program
     #endregion
 
     #region 嵌套类型
+    /// <summary>
+    /// 模拟无法重置扫描进度的第三方解码器
+    /// </summary>
+    private sealed class PendingDecoder : IFrameDecoder
+    {
+        #region Field
+        /// <summary>
+        /// 当前会话已扫描的前缀长度
+        /// </summary>
+        private int _scanned;
+        #endregion
+
+        #region Override IFrameDecoder
+        /// <inheritdoc />
+        public bool TryDecode(
+            ArraySegment<byte> buffer,
+            out int consumed,
+            out ArraySegment<byte> frame
+        )
+        {
+            if (buffer.Count <= _scanned)
+                throw new FormatException();
+            _scanned = buffer.Count;
+            consumed = 0;
+            frame = default;
+            return false;
+        }
+        #endregion
+    }
+
     /// <summary>
     /// 模拟违反消费约定的外部解码器
     /// </summary>
