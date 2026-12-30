@@ -1949,6 +1949,31 @@ internal static class Program
         var large = Payload.Encode(new string('x', 262142) + "\r\n");
         await first.WriteAsync(large, 0, large.Length);
         await UntilAsync(() => events.Contains("262142"), "large");
+        // 每轮结束前一帧并留下下一帧的半个结束符，覆盖缩容时的尾帧迁移。
+        a.NoDelay = true;
+        int before = events.Count;
+        DataReceivedEventArgs? held = null;
+        void Keep(object? sender, DataReceivedEventArgs e) => held = e;
+        server.DataReceived += Keep;
+        var fragment = Payload.Encode("a\r\nb\r");
+        await first.WriteAsync(fragment, 0, fragment.Length);
+        await UntilAsync(() => Volatile.Read(ref held) != null, "snapshot");
+        server.DataReceived -= Keep;
+        var next = Payload.Encode("\nb\r");
+        for (int i = 0; i < 70; i++)
+        {
+            await first.WriteAsync(next, 0, next.Length);
+            await UntilAsync(() => events.Count == before + i + 2, "small frames");
+        }
+        await first.WriteAsync(new byte[] { 10 }, 0, 1);
+        await UntilAsync(() => events.Count == before + 72, "last fragment");
+        Check(
+            held!.GetText() == "a" && events.Skip(before + 1).All(x => x == "b"),
+            "retained frame"
+        );
+        await first.WriteAsync(large, 0, large.Length);
+        await UntilAsync(() => events.Count == before + 73, "regrow");
+        Check(events.Last() == "262142", "large after small frames");
         await first.WriteAsync(new byte[262144], 0, 262144);
         await UntilAsync(() => Volatile.Read(ref errors) == 1, "oversize");
         await second.WriteAsync(new byte[] { 13 }, 0, 1);

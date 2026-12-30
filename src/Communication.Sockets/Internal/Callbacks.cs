@@ -1,4 +1,7 @@
 using System;
+#if NET8_0
+using System.Runtime.CompilerServices;
+#endif
 
 namespace Communication.Sockets;
 
@@ -7,6 +10,15 @@ namespace Communication.Sockets;
 /// </summary>
 internal static class Callbacks
 {
+#if NET8_0
+    #region Field
+    /// <summary>
+    /// 按委托实例复用数据事件的只读调用列表，解除订阅后不强持有旧委托
+    /// </summary>
+    private static readonly ConditionalWeakTable<Delegate, Delegate[]> DataHandlers = new();
+    #endregion
+#endif
+
     #region 事件分发
     /// <summary>
     /// 依次调用事件快照中的订阅者
@@ -28,7 +40,15 @@ internal static class Callbacks
     {
         if (handlers == null)
             return;
-        foreach (EventHandler<T> handler in handlers.GetInvocationList())
+#if NET8_0
+        var snapshot =
+            typeof(T) == typeof(DataReceivedEventArgs)
+                ? DataHandlers.GetValue(handlers, static key => key.GetInvocationList())
+                : handlers.GetInvocationList();
+#else
+        var snapshot = handlers.GetInvocationList();
+#endif
+        foreach (EventHandler<T> handler in snapshot)
         {
             if (events?.Closed == true)
                 return;

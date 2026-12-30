@@ -10,7 +10,7 @@ using Communication.Sockets;
 #region 负载选择与进程采样
 if (args.Length != 2 || !int.TryParse(args[1], out int size) || size < 1)
     throw new ArgumentException(
-        "frames|single|split|connect|recover|clients|ramp|writers|large|slow|budget|soak <count or seconds>"
+        "burst|alternate|tail|multi|response|asyncslow|frames|single|split|connect|recover|clients|ramp|writers|large|slow|budget|soak <count or seconds>"
     );
 var mode = args[0];
 var duration = mode == "soak";
@@ -21,6 +21,11 @@ var cpu = process.TotalProcessorTime;
 long baseline = GC.GetTotalAllocatedBytes(true);
 #endif
 long verified = 0;
+long sendErrors = 0,
+    receiveErrors = 0;
+int gen0 = GC.CollectionCount(0),
+    gen1 = GC.CollectionCount(1),
+    gen2 = GC.CollectionCount(2);
 int errors = 0;
 void Observe(object? sender, UnobservedTaskExceptionEventArgs e)
 {
@@ -36,6 +41,13 @@ try
     {
         switch (mode)
         {
+            case "burst":
+            case "alternate":
+            case "tail":
+            case "multi":
+            case "response":
+                await SizedFrames();
+                break;
             case "budget":
                 await Budget();
                 break;
@@ -49,6 +61,7 @@ try
                 await Connections();
                 break;
             case "writers":
+            case "asyncslow":
             case "slow":
             case "large":
             case "single":
@@ -84,6 +97,7 @@ try
             throw new TimeoutException(mode);
     }
     await run;
+    Sample("load");
     GC.Collect();
     GC.WaitForPendingFinalizers();
     // 首次回收后终结器才会释放部分对象，分开报告两个阶段。
@@ -91,6 +105,8 @@ try
     GC.Collect();
     Require(
         errors == 0
+            && sendErrors == 0
+            && receiveErrors == 0
             && (duration ? verified > 0 && watch.Elapsed.TotalSeconds >= size : verified == size)
     );
     Sample("pass");
@@ -118,9 +134,14 @@ void Sample(string stage)
 #endif
     Console.WriteLine(
         FormattableString.Invariant(
-            $"{mode} {stage} n={count} sec={t:F3} rate={count / t:F1} cpuSec={(process.TotalProcessorTime - cpu).TotalSeconds:F3} wsMiB={process.WorkingSet64 / 1048576.0:F1} peakMiB={process.PeakWorkingSet64 / 1048576.0:F1} privateMiB={process.PrivateMemorySize64 / 1048576.0:F1} heapMiB={GC.GetTotalMemory(false) / 1048576.0:F1} threads={process.Threads.Count} handles={process.HandleCount} alloc={allocated} errors={errors}"
+            $"{mode} {stage} n={count} sec={t:F3} rate={count / t:F1} cpuSec={(process.TotalProcessorTime - cpu).TotalSeconds:F3} wsMiB={process.WorkingSet64 / 1048576.0:F1} peakMiB={process.PeakWorkingSet64 / 1048576.0:F1} privateMiB={process.PrivateMemorySize64 / 1048576.0:F1} heapMiB={GC.GetTotalMemory(false) / 1048576.0:F1} threads={process.Threads.Count} handles={process.HandleCount} alloc={allocated} gc={GC.CollectionCount(0) - gen0}/{GC.CollectionCount(1) - gen1}/{GC.CollectionCount(2) - gen2} sendErrors={sendErrors} receiveErrors={receiveErrors} errors={errors}"
         )
     );
+}
+void Record(SocketStatistics stats)
+{
+    sendErrors += stats.SendFailures;
+    receiveErrors += stats.ReceiveErrors;
 }
 void Fault(Exception ex)
 {
@@ -411,6 +432,9 @@ async Task Connections()
         }
         await Task.WhenAll(clients.Select(c => c.DisconnectAsync()));
         await server.StopAsync();
+        Record(server.Statistics);
+        foreach (var c in clients)
+            Record(c.Statistics);
         Require(server.SessionCount == 0 && server.Statistics.MessagesReceived == size);
     }
     finally
@@ -432,12 +456,18 @@ async Task Transfer()
             new IPEndPoint(IPAddress.Loopback, 0),
             decoderFactory: () => new FixedLengthFrameDecoder(length)
         )
+        {
+            Messages = new MessageOptions
+            {
+                DataEvents = mode == "asyncslow" ? new DataEventOptions(16384, 1024 * 1024) : null,
+            },
+        }
     );
     server.Diagnostic += Diagnose;
     var seen = new bool[concurrent ? size : 0];
     server.DataReceived += (_, e) =>
     {
-        if (mode == "slow")
+        if (mode is "slow" or "asyncslow")
             Thread.Sleep(2);
         byte[] data = e.Data;
         int id = BitConverter.ToInt32(data, 0);
@@ -507,11 +537,125 @@ async Task Transfer()
     await client.DisconnectAsync();
     await Until(() => server.SessionCount == 0);
     await server.StopAsync();
+    Record(server.Statistics);
+    Record(client.Statistics);
     Require(
         server.Statistics.MessagesReceived == submitted
             && server.Statistics.BytesReceived == submitted * length
             && client.Statistics.BytesSent == submitted * length
             && seen.All(x => x)
     );
+}
+#endregion
+
+#region 变长帧与应答
+async Task SizedFrames()
+{
+    int width = mode == "multi" ? 8 : 1;
+    Require(size >= width);
+    bool reply = mode == "response";
+    static IFrameDecoder Decoder() => new LengthFieldFrameDecoder(0, 4, true);
+    using var server = new TcpSocketServer(
+        new TcpServerOptions(new IPEndPoint(IPAddress.Loopback, 0), decoderFactory: Decoder)
+    );
+    server.Diagnostic += Diagnose;
+    int[] next = Enumerable.Range(0, width).ToArray();
+    int published = 0;
+    Task<SendResult>? echo = null;
+    int Length(int id) =>
+        (mode == "burst" || (mode == "alternate" && id % 2 == 0) || (mode == "tail" && id == 0))
+            ? 524288
+            : 12;
+    server.DataReceived += (_, e) =>
+    {
+        var bytes = e.Data;
+        int id = BitConverter.ToInt32(bytes, 4);
+        Require(id >= 0 && id < size && id == next[id % width] && bytes.Length == Length(id));
+        next[id % width] += width;
+        for (int j = 8; j < bytes.Length; j++)
+            Require(bytes[j] == (byte)(id + j));
+        if (reply)
+            Volatile.Write(ref echo, server.SendAsync(e.SessionId!.Value, bytes));
+        Interlocked.Increment(ref verified);
+    };
+    await server.StartAsync();
+    var clients = Enumerable
+        .Range(0, width)
+        .Select(_ => new TcpSocketClient(
+            new TcpClientOptions(server.LocalEndPoint!, decoderFactory: Decoder)
+            {
+                Messages = new MessageOptions { PublishResponses = reply },
+            }
+        ))
+        .ToArray();
+    try
+    {
+        await Task.WhenAll(
+            clients.Select(
+                async (client, index) =>
+                {
+                    client.Diagnostic += Diagnose;
+                    if (reply)
+                        client.DataReceived += (_, e) =>
+                        {
+                            var copy = e.Data;
+                            Require(BitConverter.ToInt32(copy, 4) == published);
+                            copy[4] ^= 255;
+                            Interlocked.Increment(ref published);
+                        };
+                    await client.ConnectAsync();
+                    for (int id = index; id < size; id += width)
+                    {
+                        var bytes = new byte[Length(id)];
+                        Buffer.BlockCopy(BitConverter.GetBytes(bytes.Length - 4), 0, bytes, 0, 4);
+                        Buffer.BlockCopy(BitConverter.GetBytes(id), 0, bytes, 4, 4);
+                        for (int j = 8; j < bytes.Length; j++)
+                            bytes[j] = (byte)(id + j);
+                        if (reply)
+                        {
+                            var response = await client.RequestAsync(
+                                bytes,
+                                e => BitConverter.ToInt32(e.Data, 4) == id,
+                                TimeSpan.FromSeconds(5)
+                            );
+                            // 应答可能在发送端保存任务引用前到达。
+                            await Until(() => Interlocked.Read(ref verified) > id);
+                            Require(
+                                response.Data.SequenceEqual(bytes)
+                                    && (await Volatile.Read(ref echo)!).Status == SendStatus.Sent
+                            );
+                        }
+                        else
+                            Require((await client.SendAsync(bytes)).Status == SendStatus.Sent);
+                    }
+                }
+            )
+        );
+        await Until(() =>
+            Interlocked.Read(ref verified) == size
+            && (!reply || Volatile.Read(ref published) == size)
+        );
+        if (mode == "tail")
+        {
+            // 保持连接，单独观察小帧阶段结束时仍被引用的接收缓存。
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            Require(server.SessionCount == 1);
+            Sample("connected");
+        }
+        await Task.WhenAll(clients.Select(c => c.DisconnectAsync()));
+        await Until(() => server.SessionCount == 0);
+        await server.StopAsync();
+        Record(server.Statistics);
+        foreach (var c in clients)
+            Record(c.Statistics);
+        Require(server.Statistics.MessagesReceived == size);
+    }
+    finally
+    {
+        foreach (var c in clients)
+            c.Dispose();
+    }
 }
 #endregion

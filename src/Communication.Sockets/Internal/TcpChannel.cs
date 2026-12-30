@@ -128,7 +128,10 @@ internal static class TcpChannel
             messages.FrameIdleTimeout.HasValue || messages.FrameAssemblyTimeout.HasValue
                 ? new FrameDeadline(messages, router)
                 : null;
-        var buffer = new byte[Math.Min(limit, 16384)];
+        const int readSize = 16384;
+        const int retainedSize = 2 * readSize;
+        int smallReads = 0;
+        var buffer = new byte[Math.Min(limit, readSize)];
         int end = 0;
         var remote = info.RemoteEndPoint;
         while (!token.IsCancellationRequested)
@@ -139,7 +142,7 @@ internal static class TcpChannel
                 count = await SocketPlatform
                     .ReceiveAsync(
                         socket,
-                        new ArraySegment<byte>(buffer, end, Math.Min(16384, buffer.Length - end))
+                        new ArraySegment<byte>(buffer, end, Math.Min(readSize, buffer.Length - end))
                     )
                     .ConfigureAwait(false);
             }
@@ -206,6 +209,20 @@ internal static class TcpChannel
             end -= start;
             if (end > 0)
                 deadline?.Arm(newFrame || start != 0, end);
+            // 按读取轮次计数，单批粘包不会触发缩容。长帧组装期间重置。
+            if (buffer.Length >= 128 * 1024)
+            {
+                smallReads = start > 0 && start + end <= retainedSize ? smallReads + 1 : 0;
+                if (smallReads == 64)
+                {
+                    // 解码已结束，只迁移有效尾帧，保留下一次读取的空间。
+                    var smaller = new byte[retainedSize];
+                    Buffer.BlockCopy(buffer, start, smaller, 0, end);
+                    buffer = smaller;
+                    smallReads = 0;
+                    continue;
+                }
+            }
             if (end > 0 && start != 0)
                 Buffer.BlockCopy(buffer, start, buffer, 0, end);
             if (end == buffer.Length)
