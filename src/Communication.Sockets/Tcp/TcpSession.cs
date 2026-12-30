@@ -125,6 +125,7 @@ public sealed class TcpSession : ITcpSession, IDisposable
         _options = options;
         _queue = new SendQueue(socket, options.Queue, _traffic.Sent, traffic: _traffic);
         _router = new MessageRouter(_queue, options.Messages, _traffic);
+        _traffic.Connected(Info.ConnectedAt);
     }
     #endregion
 
@@ -243,7 +244,7 @@ public sealed class TcpSession : ITcpSession, IDisposable
                     },
                     args =>
                     {
-                        Callbacks.Raise(this, DataReceived, args, sessionFailure, events);
+                        Callbacks.Raise(_traffic, this, DataReceived, args, sessionFailure, events);
                         owner.Received(args, serverFailure, events);
                     },
                     _router,
@@ -262,9 +263,11 @@ public sealed class TcpSession : ITcpSession, IDisposable
         finally
         {
             _router.Close();
+            bool stopped;
             lock (_gate)
             {
-                if (_stop.IsCancellationRequested)
+                stopped = _stop.IsCancellationRequested;
+                if (stopped)
                     error = null;
                 _state = error == null ? ConnectionState.Stopped : ConnectionState.Faulted;
                 _stop.Dispose();
@@ -274,6 +277,15 @@ public sealed class TcpSession : ITcpSession, IDisposable
                 && error is not CommunicationException { Error: CommunicationError.Send }
             )
                 _traffic.ReceiveErrors();
+            var category = (error as CommunicationException)?.Error;
+            _traffic.Disconnected(
+                _expired ? nameof(CommunicationError.SessionIdleTimeout)
+                    : stopped ? "Stopped"
+                    : _router.RequestCloseReason
+                        ?? category?.ToString()
+                        ?? (error == null ? "Closed" : "Receive"),
+                category
+            );
             owner.Remove(this);
             if (_expired)
                 Report(
@@ -292,6 +304,7 @@ public sealed class TcpSession : ITcpSession, IDisposable
                         )
                 );
             Callbacks.Raise(
+                _traffic,
                 this,
                 StateChanged,
                 new StateChangedEventArgs(ConnectionState.Active, State, Info.Id),
@@ -303,7 +316,7 @@ public sealed class TcpSession : ITcpSession, IDisposable
         void Report(CommunicationException failure)
         {
             var args = new DiagnosticEventArgs(failure, Info.Id);
-            Callbacks.Raise(this, Diagnostic, args);
+            Callbacks.Raise(_traffic, this, Diagnostic, args);
             owner.Report(args);
         }
     }

@@ -9,6 +9,166 @@ public sealed class SocketStatistics
 {
     #region Prop
     /// <summary>
+    /// 已占用请求容量的业务请求总数，含未结束请求
+    /// </summary>
+    public long Requests { get; internal init; }
+
+    /// <summary>
+    /// 已成功返回匹配帧的请求数
+    /// </summary>
+    public long SuccessfulRequests { get; internal init; }
+
+    /// <summary>
+    /// 超过请求总期限的次数
+    /// </summary>
+    public long TimedOutRequests { get; internal init; }
+
+    /// <summary>
+    /// 调用方取消的业务请求数
+    /// </summary>
+    public long CanceledRequests { get; internal init; }
+
+    /// <summary>
+    /// 已准入后因断线、校验或发送等原因失败的请求数
+    /// </summary>
+    public long FailedRequests { get; internal init; }
+
+    /// <summary>
+    /// 占用请求容量的未结束请求数，含串行候位
+    /// </summary>
+    public long PendingRequests { get; internal init; }
+
+    /// <summary>
+    /// 最近一次成功请求耗时，含排队，无样本为零
+    /// </summary>
+    public TimeSpan LastResponseTime { get; internal init; }
+
+    /// <summary>
+    /// 全部成功请求的平均耗时，含排队，无样本为零
+    /// </summary>
+    public TimeSpan AverageResponseTime { get; internal init; }
+
+    /// <summary>
+    /// 成功请求的最大耗时，含排队，无样本为零
+    /// </summary>
+    public TimeSpan MaxResponseTime { get; internal init; }
+
+    /// <summary>
+    /// 候位和排队消息总数的历史峰值
+    /// </summary>
+    public long PeakSendQueueLength { get; internal init; }
+
+    /// <summary>
+    /// 候位和排队字节总数的历史峰值，不含在途写入
+    /// </summary>
+    public long PeakSendQueueBytes { get; internal init; }
+
+    /// <summary>
+    /// 接收缓存中待消费帧数的历史峰值
+    /// </summary>
+    public long PeakReceiveQueueLength { get; internal init; }
+
+    /// <summary>
+    /// 异步数据事件等待帧数的历史峰值
+    /// </summary>
+    public long PeakPendingDataEvents { get; internal init; }
+
+    /// <summary>
+    /// 发送结果的中断原因为超时的次数，含结果未知
+    /// </summary>
+    public long TimedOutSends { get; internal init; }
+
+    /// <summary>
+    /// 发送结果的中断原因为取消的次数，含结果未知
+    /// </summary>
+    public long CanceledSends { get; internal init; }
+
+    /// <summary>
+    /// 关闭队列时清除的尚未开始写入的消息数
+    /// </summary>
+    public long DiscardedSends { get; internal init; }
+
+    /// <summary>
+    /// 首次建立 TCP 会话的 UTC 时间，尚未连接时为空
+    /// </summary>
+    public DateTimeOffset? FirstConnectedAt { get; internal init; }
+
+    /// <summary>
+    /// 最近建立 TCP 会话的 UTC 时间，尚未连接时为空
+    /// </summary>
+    public DateTimeOffset? LastConnectedAt { get; internal init; }
+
+    /// <summary>
+    /// 最近结束 TCP 会话的 UTC 时间，尚未断开时为空
+    /// </summary>
+    public DateTimeOffset? LastDisconnectedAt { get; internal init; }
+
+    /// <summary>
+    /// 最近一次会话结束原因，尚未断开时为空，不含业务内容
+    /// </summary>
+    public string? LastDisconnectReason { get; internal init; }
+
+    /// <summary>
+    /// 已结束的 TCP 会话数，含主动停止
+    /// </summary>
+    public long Disconnects { get; internal init; }
+
+    /// <summary>
+    /// 自动连接尝试中成功建立会话的次数
+    /// </summary>
+    public long ReconnectSuccesses { get; internal init; }
+
+    /// <summary>
+    /// 自动连接尝试失败次数，不含主动取消
+    /// </summary>
+    public long ReconnectFailures { get; internal init; }
+
+    /// <summary>
+    /// 最近一次完整提交消息或数据报的 UTC 时间，无记录时为空
+    /// </summary>
+    public DateTimeOffset? LastSentAt { get; internal init; }
+
+    /// <summary>
+    /// 最近一次套接字读取成功的 UTC 时间，含未解码数据，无记录时为空
+    /// </summary>
+    public DateTimeOffset? LastReceivedAt { get; internal init; }
+
+    /// <summary>
+    /// 因解码失败结束的会话数，含远端关闭时的残帧
+    /// </summary>
+    public long DecodeFailures { get; internal init; }
+
+    /// <summary>
+    /// 因半包空闲或组帧总期限超时结束的会话数
+    /// </summary>
+    public long FrameTimeouts { get; internal init; }
+
+    /// <summary>
+    /// 已发送且收到有效应答的心跳轮数
+    /// </summary>
+    public long HeartbeatSuccesses { get; internal init; }
+
+    /// <summary>
+    /// 已发送且等待有效心跳应答超时的轮数，不含解析异常
+    /// </summary>
+    public long HeartbeatFailures { get; internal init; }
+
+    /// <summary>
+    /// 确认迟到或重复的隔离响应及无法匹配的心跳响应帧数
+    /// </summary>
+    public long UnexpectedResponses { get; internal init; }
+
+    /// <summary>
+    /// 事件订阅者或请求及心跳协议回调抛出异常的次数，含诊断订阅者
+    /// </summary>
+    public long CallbackErrors { get; internal init; }
+
+    /// <summary>
+    /// 按系统计时粒度估算同步耗时达到 100 毫秒的事件订阅者调用次数，含诊断事件
+    /// </summary>
+    public long SlowCallbacks { get; internal init; }
+
+    /// <summary>
     /// 因容量限制而拒绝的数据事件帧数
     /// </summary>
     public long RejectedDataEvents { get; internal init; }

@@ -67,7 +67,7 @@ public sealed class UdpEndpoint : IUdpEndpoint
         _options = options ?? throw new ArgumentNullException(nameof(options));
 
         _binding = new BoundEndpoint(
-            args => Callbacks.Raise(this, StateChanged, args, Failure),
+            args => Callbacks.Raise(_traffic, this, StateChanged, args, Failure),
             Failure,
             () => _queue?.Close()
         );
@@ -131,7 +131,7 @@ public sealed class UdpEndpoint : IUdpEndpoint
     {
         if (error.Error == CommunicationError.Receive)
             _traffic.ReceiveErrors();
-        Callbacks.Raise(this, Diagnostic, new DiagnosticEventArgs(error));
+        Callbacks.Raise(_traffic, this, Diagnostic, new DiagnosticEventArgs(error));
     }
     #endregion
 
@@ -317,6 +317,7 @@ public sealed class UdpEndpoint : IUdpEndpoint
                 }
                 _traffic.MessagesReceived();
                 Callbacks.Raise(
+                    _traffic,
                     this,
                     DataReceived,
                     new DataReceivedEventArgs(

@@ -224,3 +224,28 @@ StateChanged 在状态提交后触发。SessionOpened 在首次会话读取前�
 建连操作的底层失败通过 CommunicationException 返回，Error 区分环节，InnerException 保留原因。后台故障通过 Diagnostic 发布。逐个隔离普通订阅者同步异常并报告 Callback，继续后续订阅者。诊断订阅者异常不递归上报。异步回调返回后的异常由订阅者处理。
 
 SocketStatistics.MessagesReceived 含匹配响应、心跳及按策略忽略的空帧。SendFailures 统计 Failed 和 Unknown，ReceiveErrors 统计接收和解码错误。ReconnectAttempts 只计实际自动尝试。SendQueueLength 含候位、不含正在写入，ReceiveQueueLength 和 DroppedMessages 观察消费积压及溢出。ConnectedDuration 仅反映当前连接，ClientCount 在服务端为活动连接数。解码器、匹配器和事件处理异常使用固定说明，不附带业务异常或载荷。库无内置日志输出。
+
+### S08 统计口径
+
+每次读取 `Statistics` 得到独立只读快照。客户端按对象累计，手动重连和自动重连都保留旧值。单次连接的身份和起点见 `CurrentSession`，`ConnectedDuration` 只表示当前在线时长。单个 `TcpSession` 只统计本会话。服务端按对象汇总全部会话及服务端自身的事件，含已退出会话，峰值取各会话同时占用的合计峰值。UDP 按端点累计，TCP 专属项保持零或空。
+
+| 指标 | 计量边界 |
+| --- | --- |
+| Requests、PendingRequests | 取得业务请求容量后登记，含串行候位，不含心跳、入口参数错误、离线及容量准入拒绝。PendingRequests 为尚未结束数，旧连接清理中的请求到退出时扣除。 |
+| SuccessfulRequests、TimedOutRequests、CanceledRequests、FailedRequests | 分别为返回匹配帧、请求总期限超时、调用方取消、其他失败（含准入后的流水号校验、断线、发送失败）。四项加等待数等于请求总数，计数饱和前成立。 |
+| LastResponseTime、AverageResponseTime、MaxResponseTime | 仅成功请求，从准入至返回匹配帧，含候位、发送和异步调度。按单调时钟计时，单位为 TimeSpan，无样本为零。均值按每笔成功请求在线更新。 |
+| SendQueueLength、SendQueueBytes、PeakSendQueueLength、PeakSendQueueBytes | 就绪区与候位区合计条数、字节数及各自峰值。服务端全局预算当前占用看服务端 SendBufferBytes，含预留与在途。 |
+| RejectedSends、DiscardedSends、TimedOutSends、CanceledSends | 分别统计满载拒绝、关闭时清除的未写消息、中断原因为超时或取消的发送。统计经过发送队列的业务、请求和心跳发送。Unknown 同时计入 SendFailures 和对应中断原因，不能相加推算总数。 |
+| PeakReceiveQueueLength、PeakPendingDataEvents | Inbox 待消费帧数和异步事件待分发帧数的峰值。当前量看 ReceiveQueueLength、PendingDataEvents。DroppedMessages 只计 Inbox 溢出，RejectedDataEvents、DiscardedDataEvents 分别计事件拒绝和关闭清除。 |
+| FirstConnectedAt、LastConnectedAt、LastDisconnectedAt、Disconnects | 首次及最近 TCP 建连时间、最近退出时间和已退出会话数，含主动停止。连接尝试失败不算断开。所有时间戳为 UTC，无记录时为空。 |
+| LastDisconnectReason | 最近退出原因。Stopped 为主动停止，Closed 为无故障结束，RequestInterrupted 为非隔离请求中断，RequestWriteUnknown 为请求写入结果未知，故障使用 CommunicationError 成员名。重连成功后保留。 |
+| ReconnectSuccesses、ReconnectFailures | 自动尝试中成功建连和建连失败的次数，含首次失败后的自动重试。未结束或取消的尝试只计 ReconnectAttempts。 |
+| LastSentAt、LastReceivedAt | 最近完整提交消息或数据报、最近成功读取的 UTC 时间。接收在解码前登记，含 UDP 空报。短写只更新 BytesSent，发送成功不保证对端收到。 |
+| DecodeFailures、FrameTimeouts | 最终因解码失败、半包空闲或组帧总期限超时而退出的会话数。远端关闭残帧计解码失败，诊断转发不重复计数。 |
+| HeartbeatSuccesses、HeartbeatFailures | 已提交心跳收到有效应答、等待应答超时的轮数。排队拒绝、生成失败、解析异常后未收到有效应答及主动关闭不算对端超时。 |
+| UnexpectedResponses | 隔离模式下已失效或重复的应答、心跳编号不符或无有效探测可接收的应答。普通业务匹配失败可能是主动上报，不据此推断迟到。 |
+| CallbackErrors、SlowCallbacks | 前者统计事件、流水号解析、匹配、心跳生成或解析异常。后者按系统毫秒计时粒度估算单个事件订阅者同步耗时达到 100 ms 的次数。两者含诊断订阅者，异步返回后的工作不计。服务端自身订阅者只计入服务端。 |
+
+请求计数和耗时在同一临界区采样，队列预算沿用原有发送锁。其余高频计数单独原子读写，不保证跨字段或跨对象的同一瞬间一致。累计量达到 Int64 上限后保持上限。分位数可在压测工具按固定对数区间分桶，按累计频数估算 P95、P99，误差受桶宽和溢出桶限制。本阶段库内不维护直方图或历史样本。
+
+定位后台故障时先看 `DiagnosticEventArgs.Stage`（连接、收发、分帧、心跳、分发或会话），再核对 `SessionId`、`Error.Error` 和 `Error.Message`。诊断订阅者抛错只计数，不再触发诊断。宿主记录日志时避免直接输出底层异常链、业务报文、令牌或凭据。

@@ -43,6 +43,8 @@ internal static class Program
     /// <returns>所有回环场景的完成任务</returns>
     private static async Task RunAsync()
     {
+        Console.WriteLine("S08 statistics");
+        CheckStatistics();
         Console.WriteLine("P5 shutdown");
         await CheckShutdownAsync();
         await CheckDesktopAsync();
@@ -232,27 +234,27 @@ internal static class Program
                 traffic: traffic
             );
             using var cancel = new CancellationTokenSource();
-            var first = queue.Submit(input, 0, 4, cancel.Token);
+            var first = traffic.Track(queue.Submit(input, 0, 4, cancel.Token));
             Check(
                 await first.Admission == SendStatus.Queued && !first.Completion.IsCompleted,
                 "admission"
             );
             using var waiting = new CancellationTokenSource();
-            var second = queue.Submit(input, 0, 2, waiting.Token);
+            var second = traffic.Track(queue.Submit(input, 0, 2, waiting.Token));
             if (mode == QueueFullMode.Reject)
                 Check((await second.Completion).Status == SendStatus.QueueFull, "byte limit");
             else
             {
                 Check(!second.Admission.IsCompleted, "waiting");
                 Check(
-                    (await queue.Submit(input, 0, 4, default).Completion).Status
+                    (await traffic.Track(queue.Submit(input, 0, 4, default)).Completion).Status
                         == SendStatus.QueueFull,
                     "wait budget"
                 );
                 waiting.Cancel();
                 Check((await second.Completion).Status == SendStatus.Canceled, "wait cancel");
             }
-            var third = queue.Submit(input, 0, 2, default);
+            var third = traffic.Track(queue.Submit(input, 0, 2, default));
             cancel.Cancel();
             Check((await first.Completion).Status == SendStatus.Canceled, "queue cancel");
             if (mode == QueueFullMode.Wait)
@@ -260,9 +262,9 @@ internal static class Program
                 Check(await third.Admission == SendStatus.Queued, "promotion");
                 Check((await third.Completion).Status == SendStatus.TimedOut, "timeout");
             }
-            var a = queue.Submit(input, 0, 1, default);
-            var b = queue.Submit(input, 0, 1, default);
-            var c = queue.Submit(input, 0, 1, default);
+            var a = traffic.Track(queue.Submit(input, 0, 1, default));
+            var b = traffic.Track(queue.Submit(input, 0, 1, default));
+            var c = traffic.Track(queue.Submit(input, 0, 1, default));
             Check(
                 mode == QueueFullMode.Wait
                     ? !c.Admission.IsCompleted
@@ -286,6 +288,16 @@ internal static class Program
             );
             if (mode == QueueFullMode.Wait)
                 Check((await c.Completion).Status == SendStatus.Unavailable, "waiting drain");
+            var drained = traffic.Snapshot;
+            Check(
+                drained.DiscardedSends == (mode == QueueFullMode.Wait ? 3 : 2)
+                    && drained.PeakSendQueueLength == drained.DiscardedSends
+                    && drained.PeakSendQueueBytes == (mode == QueueFullMode.Wait ? 6 : 4)
+                    && drained.TimedOutSends == (mode == QueueFullMode.Wait ? 1 : 0)
+                    && drained.CanceledSends == (mode == QueueFullMode.Wait ? 2 : 1)
+                    && drained.RejectedSends == (mode == QueueFullMode.Wait ? 1 : 3),
+                "queue outcomes"
+            );
         }
     }
 
@@ -348,6 +360,17 @@ internal static class Program
                         PeakSendBufferBytes: 12 * 1024 * 1024 + 1
                     },
                 "interrupted bytes"
+            );
+            var interrupted = client.Statistics;
+            Check(
+                interrupted.SendFailures == 1
+                    && interrupted.CanceledSends == (reason == SendStatus.Canceled ? 1 : 0)
+                    && interrupted.TimedOutSends
+                        == (
+                            (reason == SendStatus.TimedOut ? 1 : 0)
+                            + (queued.Status == SendStatus.TimedOut ? 1 : 0)
+                        ),
+                "in-flight outcomes"
             );
         }
     }
@@ -750,6 +773,87 @@ internal static class Program
 
 
     #region 数据与事件
+    /// <summary>
+    /// 并发采样会话汇总，核验请求守恒、均值、峰值和累计字节饱和边界
+    /// </summary>
+    private static void CheckStatistics()
+    {
+        var total = new Traffic();
+        var before = total.Snapshot;
+        Parallel.For(
+            0,
+            4,
+            i =>
+            {
+                var session = new Traffic(total);
+                for (int n = 0; n < 5000; n++)
+                {
+                    session.BeginRequest();
+                    session.Received(3);
+                    session.Sent(2);
+                    session.ReceiveQueueLength();
+                    session.DataEvents(pending: 1);
+                    if (n % 8 == 0)
+                    {
+                        var view = total.Snapshot;
+                        Check(
+                            view.Requests == view.SuccessfulRequests + view.PendingRequests
+                                && view.PeakReceiveQueueLength >= view.ReceiveQueueLength
+                                && view.PeakPendingDataEvents >= view.PendingDataEvents,
+                            "snapshot invariants"
+                        );
+                    }
+                    session.ReceiveQueueLength(-1);
+                    session.DataEvents(pending: -1);
+                    session.EndRequest(
+                        Traffic.RequestOutcome.Success,
+                        TimeSpan.FromMilliseconds(i + 1)
+                    );
+                }
+            }
+        );
+        var after = total.Snapshot;
+        Check(
+            before.Requests == 0
+                && after
+                    is {
+                        Requests: 20000,
+                        SuccessfulRequests: 20000,
+                        PendingRequests: 0,
+                        BytesReceived: 60000,
+                        BytesSent: 40000,
+                        ReceiveQueueLength: 0,
+                        PendingDataEvents: 0
+                    }
+                && Math.Abs(after.AverageResponseTime.Ticks - 25000) <= 1
+                && after.MaxResponseTime == TimeSpan.FromMilliseconds(4),
+            "aggregate samples"
+        );
+        foreach (var name in new[] { "_sent", "_received", "_rejected" })
+        {
+            typeof(Traffic)
+                .GetField(
+                    name,
+                    System.Reflection.BindingFlags.NonPublic
+                        | System.Reflection.BindingFlags.Instance
+                )!
+                .SetValue(total, long.MaxValue - 1);
+        }
+        total.Sent(5);
+        total.Received(3);
+        for (int i = 0; i < 2; i++)
+            total.Track(SendOperation.Rejected(SendStatus.QueueFull));
+        Check(
+            total.Snapshot
+                is {
+                    BytesSent: long.MaxValue,
+                    BytesReceived: long.MaxValue,
+                    RejectedSends: long.MaxValue
+                },
+            "saturating counters"
+        );
+    }
+
     /// <summary>
     /// 确认远端复位有一次接收诊断并可重新启动
     /// </summary>
@@ -1212,6 +1316,20 @@ internal static class Program
             "write counters"
         );
         Check(received == 262144 && first.Statistics.BytesReceived == 131072, "traffic");
+        Check(
+            server.Statistics
+                is {
+                    BytesReceived: 262144,
+                    BytesSent: 262144,
+                    ClientCount: 2,
+                    FirstConnectedAt: not null,
+                    LastConnectedAt: not null,
+                    LastReceivedAt: not null,
+                    LastSentAt: not null
+                }
+                && first.Statistics.FirstConnectedAt == first.Info.ConnectedAt,
+            "server totals"
+        );
         var all = await server.BroadcastAsync(new byte[] { 42 });
         Check(all.Count == 2 && all.Values.All(r => r.Status == SendStatus.Sent), "broadcast");
         foreach (var peer in new[] { a, b })
@@ -1743,6 +1861,10 @@ internal static class Program
                     && packet.Data.SequenceEqual(expected),
                 "datagram content"
             );
+            Check(
+                sender.Statistics is { LastSentAt: not null, FirstConnectedAt: null, Requests: 0 },
+                "datagram metrics"
+            );
         }
         await PacketAsync(a.SendAsync(Array.Empty<byte>()), a, Array.Empty<byte>());
         await PacketAsync(
@@ -2071,6 +2193,14 @@ internal static class Program
         Check(
             frames.SequenceEqual(new[] { "a", "b" })
                 && errors.Single().SessionId == first.Info.Id
+                && errors.Single().Stage == "Framing"
+                && first.Statistics
+                    is {
+                        FrameTimeouts: 1,
+                        DecodeFailures: 0,
+                        Disconnects: 1,
+                        LastDisconnectReason: "FrameIdleTimeout"
+                    }
                 && errors.Single().Error.Error == CommunicationError.FrameIdleTimeout,
             "idle isolation"
         );
@@ -2093,6 +2223,8 @@ internal static class Program
         Check(
             errors.Last().SessionId == second.Info.Id
                 && errors.Last().Error.Error == CommunicationError.FrameAssemblyTimeout
+                && second.Statistics.FrameTimeouts == 1
+                && server.Statistics.FrameTimeouts == 2
                 && second.Statistics.BytesReceived > 7
                 && frames.Last() == "d",
             "assembly limit"
@@ -2249,6 +2381,15 @@ internal static class Program
         Check(
             client.CurrentSession!.Id != id
                 && errors.Single().SessionId == id
+                && errors.Single().Stage == "Framing"
+                && client.Statistics
+                    is {
+                        FrameTimeouts: 1,
+                        DecodeFailures: 0,
+                        Disconnects: 1,
+                        LastDisconnectReason: "FrameIdleTimeout",
+                        ReconnectSuccesses: 1
+                    }
                 && errors.Single().Error.Error == CommunicationError.FrameIdleTimeout
                 && client.Statistics.ReceiveErrors == 1
                 && client.Inbox!.TryRead(out var msg)
@@ -2349,7 +2490,12 @@ internal static class Program
                 if (index == 3)
                     Check(ReferenceEquals(item, response), "shared response");
             }
-            Check(faults == 4, "subscriber isolation");
+            Check(
+                faults == 4
+                    && client.Statistics
+                        is { CallbackErrors: 8, SlowCallbacks: >= 1, PeakPendingDataEvents: 3 },
+                "subscriber isolation"
+            );
         }
         finally
         {
@@ -2638,6 +2784,7 @@ internal static class Program
         await ExpectRequestErrorAsync<CommunicationException>(Query(255));
         var requests = Enumerable.Range(1, 64).Select(i => Query(i)).ToArray();
         var bytes = await ReadAsync(stream, 64);
+        Check(client.Statistics.PendingRequests == 64, "pending requests");
         Array.Reverse(bytes);
         await stream.WriteAsync(bytes, 0, bytes.Length);
         Check(
@@ -2690,6 +2837,25 @@ internal static class Program
             (await guarded).Data[0] == 68 && errors == 2 && inbox.Count == 2,
             "callback failures"
         );
+        var metrics = client.Statistics;
+        Check(
+            metrics
+                is {
+                    Requests: 72,
+                    SuccessfulRequests: 66,
+                    TimedOutRequests: 1,
+                    CanceledRequests: 1,
+                    FailedRequests: 4,
+                    PendingRequests: 0,
+                    UnexpectedResponses: 4,
+                    CallbackErrors: 3
+                }
+                && metrics.LastResponseTime > TimeSpan.Zero
+                && metrics.MaxResponseTime >= metrics.LastResponseTime
+                && metrics.AverageResponseTime > TimeSpan.Zero
+                && metrics.MaxResponseTime >= metrics.AverageResponseTime,
+            "request outcomes"
+        );
         var outstanding = Enumerable.Range(69, 16).Select(i => Query(i)).ToArray();
         await ReadAsync(stream, 16);
         await client.DisconnectAsync();
@@ -2697,6 +2863,18 @@ internal static class Program
             await ExpectRequestErrorAsync<CommunicationException>(request);
         await client.ConnectAsync();
         using var fresh = await listener.AcceptTcpClientAsync();
+        Check(
+            client.Statistics
+                is {
+                    FailedRequests: 20,
+                    PendingRequests: 0,
+                    Disconnects: 1,
+                    LastDisconnectReason: "Stopped"
+                }
+                && client.Statistics.FirstConnectedAt == metrics.FirstConnectedAt
+                && client.Statistics.LastConnectedAt == client.CurrentSession!.ConnectedAt,
+            "lifetime across reconnect"
+        );
         var next = Query(69);
         await ReadAsync(fresh.GetStream(), 1);
         try
@@ -2893,7 +3071,10 @@ internal static class Program
             using var badPeer = await listener.AcceptTcpClientAsync();
             await badPeer.GetStream().WriteAsync(new byte[] { 1 }, 0, 1);
             await UntilAsync(() => broken.State == ConnectionState.Faulted, "invalid custom slice");
-            Check(broken.Statistics.ReceiveErrors == 1, "custom decoder guard");
+            Check(
+                broken.Statistics is { ReceiveErrors: 1, DecodeFailures: 1, FrameTimeouts: 0 },
+                "custom decoder guard"
+            );
             await broken.StopAsync();
         }
         using var client = new TcpSocketClient(
@@ -3131,7 +3312,18 @@ internal static class Program
         );
         next.Close();
         await UntilAsync(() => client.State == ConnectionState.Disconnected, "exhaustion");
-        Check(client.Statistics.ReconnectAttempts == 2 && attempts == 3, "budget");
+        Check(
+            client.Statistics
+                is {
+                    ReconnectAttempts: 2,
+                    ReconnectSuccesses: 2,
+                    ReconnectFailures: 0,
+                    Disconnects: 2,
+                    LastDisconnectedAt: not null
+                }
+                && attempts == 3,
+            "budget"
+        );
         foreach (bool dispose in new[] { true, false })
         {
             using var retry = new TcpSocketClient(
@@ -3201,7 +3393,17 @@ internal static class Program
         Check((await request).Data[0] == 2, "reserved response");
         Check((await ReadAsync(stream, 2)).All(b => b == 100), "heartbeat threshold");
         await UntilAsync(() => Volatile.Read(ref failures) == 1, "heartbeat failure");
-        Check(client.State == ConnectionState.Faulted, "heartbeat closed");
+        Check(
+            client.State == ConnectionState.Faulted
+                && client.Statistics
+                    is {
+                        HeartbeatSuccesses: 1,
+                        HeartbeatFailures: 2,
+                        SuccessfulRequests: 1,
+                        LastDisconnectReason: "Heartbeat"
+                    },
+            "heartbeat closed"
+        );
         await client.StopAsync();
     }
 
@@ -3332,6 +3534,7 @@ internal static class Program
         Check(
             client.CurrentSession!.Id != oldSession
                 && fifth > fourth
+                && client.Statistics is { ReconnectSuccesses: 1, ReconnectFailures: 1 }
                 && client.Statistics.ReconnectAttempts == 2,
             "recovered after failed dial"
         );
@@ -3343,7 +3546,8 @@ internal static class Program
             !fresh.DataAvailable
                 && attempts == 3
                 && reports == 1
-                && client.Statistics.ReconnectAttempts == 2,
+                && client.Statistics.ReconnectAttempts == 2
+                && client.Statistics.UnexpectedResponses >= 4,
             "bounded retries"
         );
     }

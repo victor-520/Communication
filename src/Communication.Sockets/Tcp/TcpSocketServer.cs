@@ -125,7 +125,7 @@ public sealed class TcpSocketServer : ITcpServer
             throw new ArgumentException("缺少消息策略。", nameof(options));
         _traffic = new Traffic(limit: options.MaxTotalSendBytes, multiple: options.MaxSessions > 1);
         _binding = new BoundEndpoint(
-            args => Callbacks.Raise(this, StateChanged, args, Failure),
+            args => Callbacks.Raise(_traffic, this, StateChanged, args, Failure),
             Failure,
             () => _stopScan?.Cancel()
         );
@@ -165,7 +165,7 @@ public sealed class TcpSocketServer : ITcpServer
     /// </summary>
     /// <param name="error">通信故障</param>
     private void Failure(CommunicationException error) =>
-        Callbacks.Raise(this, Diagnostic, new DiagnosticEventArgs(error));
+        Callbacks.Raise(_traffic, this, Diagnostic, new DiagnosticEventArgs(error));
     #endregion
 
 
@@ -459,6 +459,7 @@ public sealed class TcpSocketServer : ITcpServer
     /// <param name="session">新会话</param>
     internal void Opened(TcpSession session) =>
         Callbacks.Raise(
+            _traffic,
             this,
             SessionOpened,
             new SessionEventArgs(session),
@@ -471,6 +472,7 @@ public sealed class TcpSocketServer : ITcpServer
     /// <param name="session">已结束的会话</param>
     internal void Closed(TcpSession session) =>
         Callbacks.Raise(
+            _traffic,
             this,
             SessionClosed,
             new SessionEventArgs(session),
@@ -487,12 +489,13 @@ public sealed class TcpSocketServer : ITcpServer
         DataReceivedEventArgs args,
         Action<CommunicationException> failure,
         DataEventDispatcher? events
-    ) => Callbacks.Raise(this, DataReceived, args, failure, events);
+    ) => Callbacks.Raise(_traffic, this, DataReceived, args, failure, events);
 
     /// <summary>
     /// 携带连接身份通知故障
     /// </summary>
     /// <param name="args">关联原会话的诊断</param>
-    internal void Report(DiagnosticEventArgs args) => Callbacks.Raise(this, Diagnostic, args);
+    internal void Report(DiagnosticEventArgs args) =>
+        Callbacks.Raise(_traffic, this, Diagnostic, args);
     #endregion
 }

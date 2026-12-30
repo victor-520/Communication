@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -94,6 +95,11 @@ internal sealed class MessageRouter
 
     #region Prop
     /// <summary>
+    /// 请求中断触发关闭时的固定原因，普通关闭为空
+    /// </summary>
+    internal string? RequestCloseReason { get; private set; }
+
+    /// <summary>
     /// 读取循环在投递前检查是否需要通知，避免纯收件箱模式占用分发资源
     /// </summary>
     internal Func<bool>? HasDataSubscribers { private get; set; }
@@ -184,7 +190,10 @@ internal sealed class MessageRouter
             _leases++;
             _count++;
             _bytes += data!.Length;
+            _traffic.BeginRequest();
         }
+        long started = Stopwatch.GetTimestamp();
+        var outcome = Traffic.RequestOutcome.Failed;
         bool acquired = false;
         try
         {
@@ -205,6 +214,7 @@ internal sealed class MessageRouter
                 }
                 catch (Exception)
                 {
+                    _traffic.CallbackError();
                     throw new CommunicationException(
                         CommunicationError.Callback,
                         "请求流水号解析异常。"
@@ -224,19 +234,39 @@ internal sealed class MessageRouter
                 await permission.ConfigureAwait(false);
                 acquired = true;
             }
-            return await ExchangeAsync(copy, match, correlationId ?? 0, deadline.Token)
+            var response = await ExchangeAsync(copy, match, correlationId ?? 0, deadline.Token)
                 .ConfigureAwait(false);
+            outcome = Traffic.RequestOutcome.Success;
+            return response;
         }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            outcome = Traffic.RequestOutcome.Canceled;
+            throw;
+        }
+        catch (OperationCanceledException)
         {
             if (!timer.IsCancellationRequested)
                 throw Offline();
+            outcome = Traffic.RequestOutcome.Timeout;
             throw new TimeoutException("请求超时。");
         }
         finally
         {
             lock (_pending)
             {
+                _traffic.EndRequest(
+                    outcome,
+                    outcome == Traffic.RequestOutcome.Success
+                        ? TimeSpan.FromTicks(
+                            (long)(
+                                (Stopwatch.GetTimestamp() - started)
+                                * (double)TimeSpan.TicksPerSecond
+                                / Stopwatch.Frequency
+                            )
+                        )
+                        : TimeSpan.Zero
+                );
                 _count--;
                 _bytes -= data.Length;
             }
@@ -291,7 +321,7 @@ internal sealed class MessageRouter
             if (sent.Status != SendStatus.Sent)
             {
                 if (sent.Status == SendStatus.Unknown)
-                    Close();
+                    Close("RequestWriteUnknown");
                 if (sent.Reason == SendStatus.Unavailable)
                     throw Offline();
                 if (sent.Status == SendStatus.Unknown && sent.Reason != SendStatus.Canceled)
@@ -312,7 +342,7 @@ internal sealed class MessageRouter
             {
                 // 仅完整发送且已永久排除编号复用时，才可保留业务连接。
                 if (_options.IsolatedRequestId == null)
-                    Close();
+                    Close("RequestInterrupted");
                 throw;
             }
         }
@@ -333,13 +363,20 @@ internal sealed class MessageRouter
     /// <summary>
     /// 撤销当前请求并阻止旧连接再次发送
     /// </summary>
-    internal void Close()
+    internal void Close() => Close(null);
+
+    /// <summary>
+    /// 仅首次关闭可写入原因，保留先发生的故障
+    /// </summary>
+    /// <param name="reason">请求触发的固定关闭原因，其他来源为空</param>
+    private void Close(string? reason)
     {
         lock (_pending)
         {
             if (_closed)
                 return;
             _traffic.Activity?.Close();
+            RequestCloseReason = reason;
             _closed = true;
             Events?.Close();
             foreach (var entry in _pending.Values)
@@ -406,6 +443,7 @@ internal sealed class MessageRouter
             }
             catch (Exception)
             {
+                _traffic.CallbackError();
                 if (probe != null)
                     probe.InvalidResponse = true;
                 report(
@@ -415,8 +453,8 @@ internal sealed class MessageRouter
             }
             if (id.HasValue)
             {
-                if (probe != null && id.Value == probe.Id)
-                    probe.Result.TrySetResult(true);
+                if (probe == null || id.Value != probe.Id || !probe.Result.TrySetResult(true))
+                    _traffic.UnexpectedResponse();
                 return;
             }
         }
@@ -435,11 +473,16 @@ internal sealed class MessageRouter
                 if (entry == null || entry.Result.Task.IsCompleted)
                 {
                     if (key.Value <= highestId)
+                    {
+                        _traffic.UnexpectedResponse();
                         return;
+                    }
                 }
                 else if (entry.Writing && entry.Version <= version && entry.Match(frame))
                 {
                     bool matched = entry.Result.TrySetResult(frame);
+                    if (!matched && highestId.HasValue)
+                        _traffic.UnexpectedResponse();
                     if (matched ? !_options.PublishResponses : highestId.HasValue)
                         return;
                 }
@@ -447,6 +490,7 @@ internal sealed class MessageRouter
         }
         catch (Exception)
         {
+            _traffic.CallbackError();
             report(new CommunicationException(CommunicationError.Callback, "消息匹配器异常。"));
         }
         if (_stop.IsCancellationRequested)
@@ -494,6 +538,7 @@ internal sealed class MessageRouter
                 }
                 catch (Exception)
                 {
+                    _traffic.CallbackError();
                     if (!_stop.IsCancellationRequested)
                         report(
                             new CommunicationException(
@@ -505,6 +550,8 @@ internal sealed class MessageRouter
                 }
                 var success = await ProbeAsync(_heartbeat, packet!, id, report)
                     .ConfigureAwait(false);
+                if (success.HasValue)
+                    _traffic.Heartbeat(success.Value);
                 if (success == true)
                     failures = 0;
                 else if (success == false && ++failures >= _heartbeat.FailureLimit)

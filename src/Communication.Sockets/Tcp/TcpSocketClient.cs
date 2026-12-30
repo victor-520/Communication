@@ -332,6 +332,8 @@ public sealed class TcpSocketClient : ITcpClient
         {
             Socket? socket = null;
             SessionInfo? info = null;
+            MessageRouter? router = null;
+            bool attempted = false;
             Exception? error = null;
             System.Diagnostics.Stopwatch? online = null;
             try
@@ -346,10 +348,11 @@ public sealed class TcpSocketClient : ITcpClient
                 }
                 caller.ThrowIfCancellationRequested();
                 generation.Token.ThrowIfCancellationRequested();
+                attempted = true;
                 if (retrying)
                     _traffic.ReconnectAttempts();
                 SendQueue queue;
-                MessageRouter router;
+
                 Task connected;
                 using (var deadline = new CancellationTokenSource(_options.ConnectTimeout))
                 using (
@@ -387,6 +390,7 @@ public sealed class TcpSocketClient : ITcpClient
                                 _options.Heartbeat
                             );
                             _session = info = snapshot;
+                            _traffic.Connected(info.ConnectedAt, retrying);
                             _queue = queue;
                             _router = router;
                             online = System.Diagnostics.Stopwatch.StartNew();
@@ -413,7 +417,15 @@ public sealed class TcpSocketClient : ITcpClient
                         info,
                         _traffic,
                         () => connected,
-                        args => Callbacks.Raise(this, DataReceived, args, report, router.Events),
+                        args =>
+                            Callbacks.Raise(
+                                _traffic,
+                                this,
+                                DataReceived,
+                                args,
+                                report,
+                                router.Events
+                            ),
                         router,
                         _options.DecoderFactory,
                         _options.MaxBufferedBytes,
@@ -450,6 +462,20 @@ public sealed class TcpSocketClient : ITcpClient
                     || caller.IsCancellationRequested
                     || error is OperationCanceledException;
                 bool fault = !canceled && error != null;
+                if (info != null)
+                {
+                    var category = (error as CommunicationException)?.Error;
+                    _traffic.Disconnected(
+                        canceled
+                            ? "Stopped"
+                            : router?.RequestCloseReason
+                                ?? category?.ToString()
+                                ?? (error == null ? "Closed" : "Receive"),
+                        canceled ? null : category
+                    );
+                }
+                else if (retrying && attempted && fault)
+                    _traffic.RetryFailed();
                 delay =
                     !canceled && (ready.Task.IsCompleted || _options.Reconnect.RetryInitial)
                         ? schedule.Next(online?.Elapsed)
@@ -642,7 +668,8 @@ public sealed class TcpSocketClient : ITcpClient
     /// <param name="id">关联会话</param>
     /// <typeparam name="T">事件参数类型</typeparam>
     private void Notify<T>(EventHandler<T>? handlers, T args, Guid? id)
-        where T : EventArgs => Callbacks.Raise(this, handlers, args, error => Report(error, id));
+        where T : EventArgs =>
+        Callbacks.Raise(_traffic, this, handlers, args, error => Report(error, id));
 
     /// <summary>
     /// 隔离诊断订阅异常，避免递归报告
@@ -651,7 +678,7 @@ public sealed class TcpSocketClient : ITcpClient
     /// <param name="id">关联会话</param>
     private void Report(CommunicationException error, Guid? id)
     {
-        Callbacks.Raise(this, Diagnostic, new DiagnosticEventArgs(error, id));
+        Callbacks.Raise(_traffic, this, Diagnostic, new DiagnosticEventArgs(error, id));
     }
     #endregion
 }

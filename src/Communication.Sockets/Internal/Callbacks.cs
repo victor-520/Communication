@@ -23,6 +23,7 @@ internal static class Callbacks
     /// <summary>
     /// 依次调用事件快照中的订阅者
     /// </summary>
+    /// <param name="traffic">事件所属端点或会话的计数器</param>
     /// <param name="sender">事件来源</param>
     /// <param name="handlers">订阅者快照</param>
     /// <param name="args">本次通知</param>
@@ -30,6 +31,7 @@ internal static class Callbacks
     /// <param name="events">异步数据通知所属队列，关闭后跳过尚未进入的订阅者</param>
     /// <typeparam name="T">事件参数类型</typeparam>
     internal static void Raise<T>(
+        Traffic traffic,
         object sender,
         EventHandler<T>? handlers,
         T args,
@@ -52,12 +54,22 @@ internal static class Callbacks
         {
             if (events?.Closed == true)
                 return;
+            bool failed = false;
+            int start = Environment.TickCount;
             try
             {
                 handler(sender, args);
             }
             catch (Exception)
             {
+                failed = true;
+            }
+            // 无符号差值允许系统毫秒计数跨越符号边界，诊断处理时间归属于各自订阅者。
+            if (unchecked((uint)(Environment.TickCount - start)) >= 100)
+                traffic.SlowCallback();
+            if (failed)
+            {
+                traffic.CallbackError();
                 report?.Invoke(
                     new CommunicationException(CommunicationError.Callback, "事件订阅者异常。")
                 );

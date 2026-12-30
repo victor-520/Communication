@@ -427,6 +427,8 @@ internal sealed class SendQueue
                     ? SendStatus.Unknown
                     : reason;
             request.Release();
+            if (status == SendStatus.Sent)
+                _traffic?.SendCompleted();
             request.Result.TrySetResult(new SendResult(status, sent, reason, failure));
         }
         if (failure != null && request.Interruption == null)
@@ -491,7 +493,7 @@ internal sealed class SendQueue
                     ? SendStatus.Sent
                     : (sent != 0 || inFlight ? SendStatus.Unknown : reason);
             if (status == SendStatus.Sent)
-                _traffic?.Activity?.Sent();
+                _traffic?.SendCompleted();
             request.Release();
             request.Result.SetResult(
                 new SendResult(status, sent, status == SendStatus.Sent ? status : reason, failure)
@@ -629,6 +631,8 @@ internal sealed class SendQueue
         /// <param name="reason">中断原因</param>
         internal void Finish(SendStatus reason)
         {
+            if (reason == SendStatus.Unavailable)
+                _owner?.DiscardSend();
             _owner?.SendQueued(-1, -Data.Length);
             Release();
             Admission.TrySetResult(reason);

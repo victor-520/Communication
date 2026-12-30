@@ -9,6 +9,23 @@ public sealed class DiagnosticEventArgs : EventArgs
 {
     #region Prop
     /// <summary>
+    /// 故障所属的处理阶段，具体错误类别和原因见 Error
+    /// </summary>
+    public string Stage =>
+        Error.Error switch
+        {
+            CommunicationError.Connect or CommunicationError.Bind or CommunicationError.Accept =>
+                "Connection",
+            CommunicationError.FrameAssemblyTimeout
+            or CommunicationError.FrameIdleTimeout
+            or CommunicationError.Decode => "Framing",
+            CommunicationError.Heartbeat or CommunicationError.HeartbeatQueue => "Heartbeat",
+            CommunicationError.Callback or CommunicationError.DataEventCapacity => "Dispatch",
+            CommunicationError.SessionIdleTimeout => "Session",
+            _ => Error.Error.ToString(),
+        };
+
+    /// <summary>
     /// 保留原始异常和失败环节的故障信息
     /// </summary>
     public CommunicationException Error { get; }
