@@ -176,8 +176,17 @@ await link.DisconnectAsync();
 - TcpSocketClient 和 TcpSession 均提供 RequestAsync(data, match, timeout, cancellationToken, correlationId)。服务端从 SessionOpened 的 e.Session 通过模式匹配取得 TcpSession。请求数组须包含协议头、长度及结束符，库不自动补齐。
 - 默认无流水号，串行候位。match 仅接受对应应答，须排除主动上报。关联协议在 MessageOptions.Correlation 中从帧提取 long?，上报返回 null。发送时传入同一 correlationId，支持乱序返回。在途重复编号拒绝，协议需避免在仍可能收到重复帧时复用编号。两种模式按会话选择。
 - 默认最多 64 条、合计 16 MiB 业务请求，含候位。通过 maxPendingRequests 和 maxRequestBytes 调整。未连接、容量不足或编号冲突抛 InvalidOperationException。请求期限含候位和发送，超时抛 TimeoutException，调用方取消抛 OperationCanceledException，断线或提交失败抛 CommunicationException。发送队列仍执行独立准入与发送期限。
-- 候位取消不关闭连接。请求已发出后超时或取消会关闭整个连接，包括并行请求，以隔离迟到应答。断线不保证远端未执行，库不会重发。匹配异常报告 Callback，当前帧进入上报路径。匹配成功默认仅完成请求，PublishResponses 为 true 时也走普通通知。
+- 候位取消不关闭连接。默认情况下，已发送请求超时或取消会关闭整个连接，包括并行请求。只配置 Correlation 仍沿用默认策略。断线不保证远端未执行，库不会重发。匹配异常报告 Callback，当前帧进入上报路径。匹配成功默认仅完成请求，PublishResponses 为 true 时也走普通通知。
 - Inbox 在客户端离线时为空，每次连接重新获取。receiveCapacity 默认零，启用后先入队再触发普通事件。只消费队列时无需订阅事件。TryRead(out var frame) 按顺序取出，Count 查看深度，Clear 主动清空。达到条数或 receiveBytes（默认 16 MiB）时默认拒收新帧，DropOldest 为 true 时淘汰足够的旧帧。单帧超出字节预算只丢新帧。事件仍投递，断开清空旧队列。
+
+### 单请求隔离
+
+仅当协议有可靠帧边界、应答原样回显唯一流水号、主动上报可区分、旧应答不会在新连接重放时，才可同时配置 `MessageOptions.IsolatedRequestId` 和 `Correlation`。普通发送和心跳也不能产生与业务请求混淆的应答。无法证明这些条件时保留默认设置。
+
+- IsolatedRequestId 从请求副本读取 long?，须快速返回、只读且不保留数组。缺少 Correlation 时请求抛 InvalidOperationException。请求编号缺失或与 correlationId 不符抛 ArgumentException，提取器异常抛 CommunicationException（Callback），均不发送。
+- 由调用方按同一连接的登记顺序严格递增分配编号。并发调用需协调登记顺序，无需等待上笔应答。重复、回退、回绕均抛 InvalidOperationException。登记即占用编号，包括随后被拒绝或撤销的发送。耗尽后须更换连接。详见[隔离决策](ADR-002-请求隔离.md)。
+- 仅 Sent 后等待应答超时或取消可以保留连接。部分写入或 Unknown 仍断开。调用方取消、请求超时、离线及发送失败的异常类型不变。发送队列自身超时属于发送失败。完整发送后，匹配与取消以先取得完成权的一方为准。
+- 心跳优先。Correlation 对上报返回 null。没有有效等待项且不高于已登记最大值的响应视为过期，含跳号和重复响应，即使 PublishResponses 为 true 也不再次投递。高于最大值的未知编号、上报和未通过业务匹配的帧仍走普通分发。启用后，即使等待项已清空，也会解析后续帧。
 
 ## 重连与心跳
 

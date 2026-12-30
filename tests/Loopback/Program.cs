@@ -63,6 +63,9 @@ internal static class Program
             await CheckServerEventsAsync();
             Console.WriteLine("P4 requests");
             await CheckRequestsAsync(local);
+            Console.WriteLine("S03 request isolation");
+            await CheckIsolationAsync(local);
+            await CheckIsolationLimitsAsync(local);
             Console.WriteLine("P4 reconnect");
             await CheckRecoveryAsync(local);
             Console.WriteLine("P4 heartbeat");
@@ -1964,6 +1967,257 @@ internal static class Program
 
     #region 应答竞争
     /// <summary>
+    /// 核对隔离协议的登记限制、反序响应、迟到帧和异常分流
+    /// </summary>
+    /// <param name="listener">复用的本机监听端</param>
+    /// <returns>客户端断开并清空等待请求的任务</returns>
+    private static async Task CheckIsolationAsync(TcpListener listener)
+    {
+        var ep = (IPEndPoint)listener.LocalEndpoint;
+        var limit = TimeSpan.FromSeconds(5);
+        using var client = new TcpSocketClient(
+            new TcpClientOptions(ep, decoderFactory: () => new FixedLengthFrameDecoder(1))
+            {
+                Messages = new MessageOptions(receiveCapacity: 16)
+                {
+                    Correlation = e =>
+                        e.Data[0] switch
+                        {
+                            0 => null,
+                            255 => throw new FormatException(),
+                            var id => id,
+                        },
+                    IsolatedRequestId = data =>
+                        data[0] == 255 ? throw new FormatException() : data[0],
+                },
+            }
+        );
+        int errors = 0;
+        client.Diagnostic += (_, e) =>
+        {
+            if (e.Error.Error == CommunicationError.Callback)
+                Interlocked.Increment(ref errors);
+        };
+        await client.ConnectAsync();
+        using var peer = await listener.AcceptTcpClientAsync();
+        var stream = peer.GetStream();
+        Task<DataReceivedEventArgs> Query(int id, CancellationToken token = default) =>
+            client.RequestAsync(new[] { (byte)id }, _ => true, limit, token, id);
+        await ExpectRequestErrorAsync<ArgumentException>(
+            client.RequestAsync(new byte[] { 1 }, _ => true, limit, correlationId: 2)
+        );
+        await ExpectRequestErrorAsync<CommunicationException>(Query(255));
+        var requests = Enumerable.Range(1, 64).Select(i => Query(i)).ToArray();
+        var bytes = await ReadAsync(stream, 64);
+        Array.Reverse(bytes);
+        await stream.WriteAsync(bytes, 0, bytes.Length);
+        Check(
+            (await Task.WhenAll(requests))
+                .Select(e => (int)e.Data[0])
+                .SequenceEqual(Enumerable.Range(1, 64)),
+            "64 reversed"
+        );
+        await ExpectRequestErrorAsync<InvalidOperationException>(Query(64));
+        var late = client.RequestAsync(
+            new byte[] { 65 },
+            _ => true,
+            TimeSpan.FromMilliseconds(250),
+            correlationId: 65
+        );
+        var survivor = Query(66);
+        await ReadAsync(stream, 2);
+        await ExpectRequestErrorAsync<TimeoutException>(late);
+        await ExpectRequestErrorAsync<InvalidOperationException>(Query(65));
+        await stream.WriteAsync(new byte[] { 65, 64, 220, 0, 66, 66 }, 0, 6);
+        Check((await survivor).Data[0] == 66, "survives timeout");
+        using var cancel = new CancellationTokenSource();
+        var canceled = Query(67, cancel.Token);
+        // 对端读到字节时，本地发送回调可能尚未退出。后续写成功才证明前一笔已完整提交。
+        Check((await client.SendAsync(new byte[] { 0 })).Status == SendStatus.Sent, "send barrier");
+        Check(
+            (await ReadAsync(stream, 2)).SequenceEqual(new byte[] { 67, 0 }),
+            "cancel after send"
+        );
+        cancel.Cancel();
+        await ExpectRequestErrorAsync<OperationCanceledException>(canceled);
+        await stream.WriteAsync(new byte[] { 67, 0 }, 0, 2);
+        var inbox = client.Inbox!;
+        await UntilAsync(() => inbox.Count >= 3, "late without pending");
+        Check(
+            inbox.Count == 3 && inbox.TryRead(out var unknown) && unknown!.Data[0] == 220,
+            "duplicate and unknown"
+        );
+        inbox.Clear();
+        int calls = 0;
+        var guarded = client.RequestAsync(
+            new byte[] { 68 },
+            _ => ++calls == 1 ? throw new FormatException() : true,
+            limit,
+            correlationId: 68
+        );
+        await ReadAsync(stream, 1);
+        await stream.WriteAsync(new byte[] { 255, 68, 68 }, 0, 3);
+        Check(
+            (await guarded).Data[0] == 68 && errors == 2 && inbox.Count == 2,
+            "callback failures"
+        );
+        var outstanding = Enumerable.Range(69, 16).Select(i => Query(i)).ToArray();
+        await ReadAsync(stream, 16);
+        await client.DisconnectAsync();
+        foreach (var request in outstanding)
+            await ExpectRequestErrorAsync<CommunicationException>(request);
+        await client.ConnectAsync();
+        using var fresh = await listener.AcceptTcpClientAsync();
+        var next = Query(69);
+        await ReadAsync(fresh.GetStream(), 1);
+        try
+        {
+            await stream.WriteAsync(new byte[] { 69 }, 0, 1);
+        }
+        catch (System.IO.IOException) { }
+        await fresh.GetStream().WriteAsync(new byte[] { 0 }, 0, 1);
+        await UntilAsync(() => client.Inbox!.Count == 1, "new generation barrier");
+        Check(!next.IsCompleted, "old connection response");
+        await fresh.GetStream().WriteAsync(new byte[] { 69 }, 0, 1);
+        await next;
+
+        using var writing = new CancellationTokenSource();
+        fresh.ReceiveBufferSize = 1024;
+        var large = new byte[12 * 1024 * 1024];
+        large[0] = 70;
+        var blocked = client.RequestAsync(large, _ => true, limit, writing.Token, 70);
+        await ReadAsync(fresh.GetStream(), 1);
+        using var queued = new CancellationTokenSource();
+        var pending = Query(71, queued.Token);
+        queued.Cancel();
+        await ExpectRequestErrorAsync<OperationCanceledException>(pending);
+        Check(client.State == ConnectionState.Connected, "queued preserves connection");
+        writing.Cancel();
+        await ExpectRequestErrorAsync<OperationCanceledException>(blocked);
+        await UntilAsync(() => client.State != ConnectionState.Connected, "unknown closes");
+        await client.StopAsync();
+    }
+
+    /// <summary>
+    /// 在可控的路由入口验证超时竞争、容量释放及心跳优先级
+    /// </summary>
+    /// <param name="listener">提供真实写端的监听器</param>
+    /// <returns>写循环退出的任务</returns>
+    private static async Task CheckIsolationLimitsAsync(TcpListener listener)
+    {
+        var ep = (IPEndPoint)listener.LocalEndpoint;
+        var limit = TimeSpan.FromSeconds(3);
+        using var socket = new Socket(
+            AddressFamily.InterNetwork,
+            SocketType.Stream,
+            ProtocolType.Tcp
+        );
+        await socket.ConnectAsync(ep);
+        using var peer = await listener.AcceptTcpClientAsync();
+        var stream = peer.GetStream();
+        var traffic = new Traffic();
+        var queue = new SendQueue(socket, new QueueOptions(), traffic.Sent);
+        var options = new MessageOptions(maxRequestBytes: 256, receiveCapacity: 1)
+        {
+            IsolatedRequestId = b => BitConverter.ToInt32(b, 0),
+            Correlation = e => BitConverter.ToInt32(e.Data, 0),
+            PublishResponses = true,
+        };
+        var router = new MessageRouter(
+            queue,
+            options,
+            traffic,
+            new HeartbeatOptions(new byte[] { 1 }, e => e.Length == 1, limit, limit)
+        );
+        var writer = queue.RunAsync();
+        Task<DataReceivedEventArgs> Query(int id) =>
+            router.RequestAsync(
+                BitConverter.GetBytes(id),
+                _ => true,
+                TimeSpan.FromMilliseconds(150),
+                default,
+                id
+            );
+        for (int batch = 0; batch < 8; batch++)
+        {
+            var requests = Enumerable.Range(batch * 64, 64).Select(Query).ToArray();
+            await ReadAsync(stream, 256);
+            foreach (var request in requests)
+                await ExpectRequestErrorAsync<TimeoutException>(request);
+            Check(router.PendingCount == 0, "timeout capacity released");
+        }
+        await ExpectRequestErrorAsync<InvalidOperationException>(Query(0));
+        using var entered = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        var race = router.RequestAsync(
+            BitConverter.GetBytes(512),
+            _ =>
+            {
+                entered.Set();
+                resume.Wait(3000);
+                return true;
+            },
+            TimeSpan.FromMilliseconds(300),
+            default,
+            512
+        );
+        await ReadAsync(stream, 4);
+        void Route(byte[] frame) =>
+            router.Route(
+                new DataReceivedEventArgs(frame, ep),
+                _ => throw new Exception("parse"),
+                _ => { }
+            );
+        var match = Task.Run(() => Route(BitConverter.GetBytes(512)));
+        await UntilAsync(() => entered.IsSet, "timeout matcher");
+        await ExpectRequestErrorAsync<TimeoutException>(race);
+        resume.Set();
+        await match;
+        Check(router.Inbox.Count == 0, "timeout wins once");
+        using var stop = new CancellationTokenSource();
+        var won = router.RequestAsync(
+            BitConverter.GetBytes(513),
+            _ => true,
+            limit,
+            stop.Token,
+            513
+        );
+        await queue.Submit(new byte[] { 0 }, 0, 1, default).Completion;
+        await ReadAsync(stream, 5);
+        Route(new byte[] { 1 });
+        Route(BitConverter.GetBytes(513));
+        stop.Cancel();
+        Check(
+            router.Inbox.TryRead(out var published)
+                && ReferenceEquals(await won, published)
+                && router.PendingCount == 0,
+            "response wins once"
+        );
+        router.Close();
+        await writer;
+    }
+
+    /// <summary>
+    /// 验证请求以指定异常结束，意外成功或其他异常均视为失败
+    /// </summary>
+    /// <typeparam name="T">预期的终止异常</typeparam>
+    /// <param name="request">待检查的请求任务</param>
+    /// <returns>终态检查任务</returns>
+    private static async Task ExpectRequestErrorAsync<T>(Task request)
+        where T : Exception
+    {
+        try
+        {
+            await request;
+        }
+        catch (T)
+        {
+            return;
+        }
+        throw new Exception("Expected " + typeof(T).Name);
+    }
+
+    /// <summary>
     /// 验证主动上报、串行候位、迟到隔离、取消竞争及乱序关联
     /// </summary>
     /// <param name="listener">回环对端</param>
@@ -2034,6 +2288,15 @@ internal static class Program
             e => e.Data[0] == 9 ? throw new Exception("private") : e.Data[0] == 2,
             timeout
         );
+        using var permission = new CancellationTokenSource();
+        var withdrawn = client.RequestAsync(
+            new byte[] { 99 },
+            _ => true,
+            timeout,
+            permission.Token
+        );
+        permission.Cancel();
+        await ExpectRequestErrorAsync<OperationCanceledException>(withdrawn);
         var second = client.RequestAsync(new byte[] { 3 }, e => e.Data[0] == 4, timeout);
         try
         {
@@ -2149,6 +2412,36 @@ internal static class Program
         }
         catch (CommunicationException) { }
         await parallel.StopAsync();
+        await parallel.ConnectAsync();
+        using var defaultPeer = await listener.AcceptTcpClientAsync();
+        var expired = parallel.RequestAsync(
+            new byte[] { 31 },
+            _ => true,
+            TimeSpan.FromMilliseconds(250),
+            correlationId: 31
+        );
+        var sibling = parallel.RequestAsync(
+            new byte[] { 32 },
+            _ => true,
+            timeout,
+            correlationId: 32
+        );
+        await ReadAsync(defaultPeer.GetStream(), 2);
+        await ExpectRequestErrorAsync<TimeoutException>(expired);
+        await ExpectRequestErrorAsync<CommunicationException>(sibling);
+        await parallel.StopAsync();
+        using var invalid = new TcpSocketClient(
+            new TcpClientOptions(ep)
+            {
+                Messages = new MessageOptions { IsolatedRequestId = b => b[0] },
+            }
+        );
+        await invalid.ConnectAsync();
+        using var unused = await listener.AcceptTcpClientAsync();
+        await ExpectRequestErrorAsync<InvalidOperationException>(
+            invalid.RequestAsync(new byte[] { 1 }, _ => true, timeout)
+        );
+        await invalid.StopAsync();
     }
     #endregion
 

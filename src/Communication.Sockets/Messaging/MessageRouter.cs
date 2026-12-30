@@ -62,6 +62,11 @@ internal sealed class MessageRouter
     private long _sequence;
 
     /// <summary>
+    /// 隔离模式只保留本连接已登记的最大编号，跳过的编号也不再接受
+    /// </summary>
+    private long? _highestId;
+
+    /// <summary>
     /// 本轮探测的响应入口
     /// </summary>
     private Pending? _probe;
@@ -92,6 +97,18 @@ internal sealed class MessageRouter
     /// 当前会话的主动消息缓存
     /// </summary>
     internal ReceiveQueue Inbox { get; }
+
+    /// <summary>
+    /// 包含候位请求的业务容量占用，不含独立心跳
+    /// </summary>
+    internal int PendingCount
+    {
+        get
+        {
+            lock (_pending)
+                return _count;
+        }
+    }
     #endregion
 
     #region Ctor
@@ -140,6 +157,8 @@ internal sealed class MessageRouter
         Guard.Stream(data, 0, data?.Length ?? 0);
         if (match == null)
             throw new ArgumentNullException(nameof(match));
+        if (_options.IsolatedRequestId != null && _options.Correlation == null)
+            throw new InvalidOperationException("请求隔离必须配置应答流水号解析器。");
         if (correlationId.HasValue != (_options.Correlation != null))
             throw new ArgumentException("流水号与会话关联策略不一致。", nameof(correlationId));
         using var timer = new CancellationTokenSource(Guard.Duration(timeout, nameof(timeout)));
@@ -165,6 +184,28 @@ internal sealed class MessageRouter
                 timer.Token
             );
             var copy = data;
+            if (_options.IsolatedRequestId is { } readId)
+            {
+                deadline.Token.ThrowIfCancellationRequested();
+                copy = (byte[])data.Clone();
+                long? actual;
+                try
+                {
+                    actual = readId(copy);
+                }
+                catch (Exception)
+                {
+                    throw new CommunicationException(
+                        CommunicationError.Callback,
+                        "请求流水号解析异常。"
+                    );
+                }
+                if (actual != correlationId)
+                    throw new ArgumentException(
+                        "请求报文与登记流水号不一致。",
+                        nameof(correlationId)
+                    );
+            }
             if (!correlationId.HasValue)
             {
                 var permission = _serial.WaitAsync(deadline.Token);
@@ -224,7 +265,13 @@ internal sealed class MessageRouter
                 _probe = entry;
             else
             {
-                if (_pending.ContainsKey(key))
+                if (_options.IsolatedRequestId != null)
+                {
+                    if (key <= _highestId)
+                        throw new InvalidOperationException("隔离请求的流水号必须严格递增。");
+                    _highestId = key;
+                }
+                else if (_pending.ContainsKey(key))
                     throw new InvalidOperationException("流水号已在使用。");
                 _pending.Add(key, entry);
             }
@@ -240,8 +287,12 @@ internal sealed class MessageRouter
             var sent = await completion.ConfigureAwait(false);
             if (sent.Status != SendStatus.Sent)
             {
-                if (!probe && sent.Status == SendStatus.Unknown)
+                if (sent.Status == SendStatus.Unknown)
                     Close();
+                if (sent.Reason == SendStatus.Unavailable)
+                    throw Offline();
+                if (sent.Status == SendStatus.Unknown && sent.Reason != SendStatus.Canceled)
+                    throw new CommunicationException(CommunicationError.Send, "请求写入结果未知。");
                 token.ThrowIfCancellationRequested();
                 throw new CommunicationException(CommunicationError.Send, "请求未完整提交。");
             }
@@ -251,8 +302,8 @@ internal sealed class MessageRouter
             }
             catch (OperationCanceledException)
             {
-                // 已提交的业务请求可能仍有迟到响应，释放串行许可前先撤销整个会话。
-                if (!probe)
+                // 仅完整发送且已永久排除编号复用时，才可保留业务连接。
+                if (!probe && _options.IsolatedRequestId == null)
                     Close();
                 throw;
             }
@@ -328,6 +379,7 @@ internal sealed class MessageRouter
         long version;
         Pending? probe;
         bool hasRequests;
+        long? highestId;
         lock (_pending)
         {
             if (_closed)
@@ -335,6 +387,7 @@ internal sealed class MessageRouter
             version = _sequence;
             probe = _probe;
             hasRequests = _pending.Count != 0;
+            highestId = _highestId;
         }
         _traffic.MessagesReceived();
         if (frame.Length == 0 && !_options.DeliverEmpty)
@@ -348,7 +401,7 @@ internal sealed class MessageRouter
                 return;
             }
             long? key =
-                !hasRequests ? null
+                !hasRequests && !highestId.HasValue ? null
                 : _options.Correlation == null ? 0L
                 : _options.Correlation(frame);
             if (key.HasValue)
@@ -356,16 +409,18 @@ internal sealed class MessageRouter
                 Pending? entry;
                 lock (_pending)
                     _pending.TryGetValue(key.Value, out entry);
-                if (
-                    entry != null
-                    && entry.Writing
-                    && entry.Version <= version
-                    && !entry.Result.Task.IsCompleted
-                    && entry.Match!(frame)
-                    && entry.Result.TrySetResult(frame)
-                    && !_options.PublishResponses
-                )
-                    return;
+                // 已结束的编号不会再次登记。即使最后一个请求已退出，也要识别迟到或重复帧。
+                if (entry == null || entry.Result.Task.IsCompleted)
+                {
+                    if (key.Value <= highestId)
+                        return;
+                }
+                else if (entry.Writing && entry.Version <= version && entry.Match!(frame))
+                {
+                    bool matched = entry.Result.TrySetResult(frame);
+                    if (matched ? !_options.PublishResponses : highestId.HasValue)
+                        return;
+                }
             }
         }
         catch (Exception)

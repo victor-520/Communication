@@ -67,6 +67,13 @@ public sealed class MessageOptions
     public Func<DataReceivedEventArgs, long?>? Correlation { get; init; }
 
     /// <summary>
+    /// 配置后从请求副本读取流水号，允许完整发送后仅结束超时或取消的请求。默认关闭隔离。
+    /// 仅适用于应答原样回显编号、上报可区分且不跨连接重放的协议。须同时配置
+    /// <see cref="Correlation"/>，按严格递增顺序登记，解析器须快速返回且不得修改或保留副本
+    /// </summary>
+    public Func<byte[], long?>? IsolatedRequestId { get; init; }
+
+    /// <summary>
     /// 是否将匹配成功的业务响应也交给队列和事件
     /// </summary>
     public bool PublishResponses { get; init; }
