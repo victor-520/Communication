@@ -75,6 +75,8 @@ internal static class Program
         {
             local.Stop();
         }
+        Console.WriteLine("S04 server idle");
+        await CheckIdleAsync();
         Console.WriteLine("P3 TCP");
         await CheckServerAsync(IPAddress.Loopback);
         await CheckStopRaceAsync();
@@ -1063,6 +1065,327 @@ internal static class Program
             ),
             "state order"
         );
+    }
+    #endregion
+
+
+    #region 服务端空闲回收
+    /// <summary>
+    /// 验证禁用、极值、接收续期和双向续期
+    /// </summary>
+    /// <returns>空闲策略验证任务</returns>
+    private static async Task CheckIdleAsync()
+    {
+        var address = new IPEndPoint(IPAddress.Loopback, 0);
+        foreach (
+            var invalid in new[] { TimeSpan.MinValue, TimeSpan.Zero, TimeSpan.FromTicks(9999) }
+        )
+        {
+            try
+            {
+                _ = new TcpServerOptions(address) { SessionIdleTimeout = invalid };
+                Check(false, "invalid idle timeout");
+            }
+            catch (ArgumentOutOfRangeException) { }
+        }
+        try
+        {
+            _ = new TcpServerOptions(address) { SessionIdleMode = (SessionIdleMode)99 };
+            Check(false, "invalid idle mode");
+        }
+        catch (ArgumentOutOfRangeException) { }
+
+        foreach (
+            var timeout in new TimeSpan?[] { null, TimeSpan.MaxValue, TimeSpan.FromMilliseconds(1) }
+        )
+        {
+            using var server = new TcpSocketServer(
+                timeout == null
+                    ? new TcpServerOptions(address)
+                    : new TcpServerOptions(address) { SessionIdleTimeout = timeout }
+            );
+            int closed = 0;
+            server.SessionClosed += (_, _) => Interlocked.Increment(ref closed);
+            await server.StartAsync();
+            using var peer = new TcpClient();
+            await peer.ConnectAsync(IPAddress.Loopback, server.LocalEndPoint!.Port);
+            if (timeout == TimeSpan.FromMilliseconds(1))
+                await UntilAsync(() => Volatile.Read(ref closed) == 1, "minimum timeout");
+            else
+            {
+                await UntilAsync(() => server.SessionCount == 1, "idle accepted");
+                await Task.Delay(timeout == null ? 1200 : 1100);
+                Check(
+                    server.SessionCount == 1 && server.IdleScan.IsCompleted == (timeout == null),
+                    "disabled or long idle"
+                );
+            }
+            await server.StopAsync();
+            Check(server.IdleScan.IsCompleted && closed == 1, "stop scan");
+        }
+
+        foreach (var mode in new[] { SessionIdleMode.ReceiveOnly, SessionIdleMode.Bidirectional })
+        {
+            using var server = new TcpSocketServer(
+                new TcpServerOptions(address)
+                {
+                    SessionIdleTimeout = TimeSpan.FromMilliseconds(350),
+                    SessionIdleMode = mode,
+                }
+            );
+            await server.StartAsync();
+            using var peer = new TcpClient();
+            await peer.ConnectAsync(IPAddress.Loopback, server.LocalEndPoint!.Port);
+            await UntilAsync(() => server.SessionCount == 1, "push accepted");
+            var session = server.Sessions.Single();
+            var activity = session.Info.Activity!;
+            for (int i = 0; i < 10 && server.SessionCount != 0; i++)
+            {
+                var sent = await session.SendAsync(new byte[] { 1 });
+                if (mode == SessionIdleMode.Bidirectional)
+                    Check(sent.Status == SendStatus.Sent, "bidirectional push");
+                await Task.Delay(80);
+            }
+            Check(
+                activity.LastSentAt?.Offset == TimeSpan.Zero
+                    && activity.LastReceivedAt == null
+                    && activity.LastBusinessActivityAt == null,
+                "push is not inbound activity"
+            );
+            Check(
+                server.SessionCount == (mode == SessionIdleMode.ReceiveOnly ? 0 : 1),
+                "push policy"
+            );
+            await UntilAsync(() => server.SessionCount == 0, "push ended");
+            await server.StopAsync();
+        }
+
+        await CheckIdleCapacityAsync();
+        await CheckIdleCleanupAsync();
+        await CheckIdleRacesAsync();
+    }
+
+    /// <summary>
+    /// 在满载时交错发送半帧和完整帧，只清除沉默会话并复用名额
+    /// </summary>
+    /// <returns>容量及临界活动验证任务</returns>
+    private static async Task CheckIdleCapacityAsync()
+    {
+        var timeout = TimeSpan.FromMilliseconds(600);
+        using var server = new TcpSocketServer(
+            new TcpServerOptions(
+                new IPEndPoint(IPAddress.Loopback, 0),
+                maxSessions: 2,
+                decoderFactory: () => new FixedLengthFrameDecoder(2)
+            )
+            {
+                SessionIdleTimeout = timeout,
+            }
+        );
+        var diagnostics = new System.Collections.Concurrent.ConcurrentQueue<Guid?>();
+        var closed = new System.Collections.Concurrent.ConcurrentQueue<Guid>();
+        int rejected = 0;
+        server.Diagnostic += (_, e) =>
+        {
+            if (e.Error.Error == CommunicationError.SessionIdleTimeout)
+                diagnostics.Enqueue(e.SessionId);
+            if (e.Error.Error == CommunicationError.Accept)
+                Interlocked.Increment(ref rejected);
+        };
+        server.SessionClosed += (_, e) => closed.Enqueue(e.Session.Info.Id);
+        await server.StartAsync();
+        int port = server.LocalEndPoint!.Port;
+        using var live = new TcpClient();
+        using var idle = new TcpClient();
+        using var excess = new TcpClient();
+        await live.ConnectAsync(IPAddress.Loopback, port);
+        await UntilAsync(() => server.SessionCount == 1, "live accepted");
+        var session = (TcpSession)server.Sessions.Single();
+        var activity = session.Info.Activity!;
+        Check(
+            session.Info.ConnectedAt.Offset == TimeSpan.Zero && activity.LastReceivedAt == null,
+            "connect UTC"
+        );
+        await idle.ConnectAsync(IPAddress.Loopback, port);
+        await UntilAsync(() => server.SessionCount == 2, "full");
+        var silent = (TcpSession)server.Sessions.Single(s => s != session);
+        await excess.ConnectAsync(IPAddress.Loopback, port);
+        await UntilAsync(() => Volatile.Read(ref rejected) == 1, "max sessions");
+        var waiting = silent.RequestAsync(new byte[] { 1 }, _ => false, TimeSpan.FromSeconds(10));
+        await Task.Delay(450);
+        var beforeRead = System.Diagnostics.Stopwatch.GetTimestamp();
+        await live.GetStream().WriteAsync(new byte[] { 1 }, 0, 1);
+        await UntilAsync(() => activity.LastReceivedAt != null, "partial receive");
+        Check(
+            activity.LastBusinessActivityAt == null
+                && activity.LastReceivedAt?.Offset == TimeSpan.Zero,
+            "partial only"
+        );
+        // 模拟扫描选中旧连接后、实际清理前读到新字节。
+        session.ExpireIfIdle(beforeRead, TimeSpan.FromMilliseconds(1));
+        for (int i = 0; i < 6; i++)
+        {
+            await Task.Delay(120);
+            await live.GetStream().WriteAsync(new byte[] { 2, 3 }, 0, 2);
+        }
+        await UntilAsync(() => session.Statistics.BytesReceived == 13, "periodic receive");
+        Check(
+            activity.LastBusinessActivityAt?.Offset == TimeSpan.Zero
+                && server.Sessions.Single() == session,
+            "active survived"
+        );
+        try
+        {
+            await waiting;
+            Check(false, "pending request survived");
+        }
+        catch (CommunicationException) { }
+        await silent.StopAsync();
+        Check(
+            diagnostics.Single() == silent.Info.Id && closed.Single() == silent.Info.Id,
+            "idle identity"
+        );
+        using var replacement = new TcpClient();
+        await replacement.ConnectAsync(IPAddress.Loopback, port);
+        await UntilAsync(() => server.SessionCount == 2, "capacity recovered");
+        await server.StopAsync();
+        Check(
+            closed.Count == 3 && closed.Distinct().Count() == 3 && diagnostics.Count == 1,
+            "unique close"
+        );
+    }
+
+    /// <summary>
+    /// 阻塞异步订阅者并制造在途写入，验证关闭不等待回调且排队发送全部结束
+    /// </summary>
+    /// <returns>收发资源回收任务</returns>
+    private static async Task CheckIdleCleanupAsync()
+    {
+        using var server = new TcpSocketServer(
+            new TcpServerOptions(new IPEndPoint(IPAddress.Loopback, 0))
+            {
+                SessionIdleTimeout = TimeSpan.FromMilliseconds(450),
+                Messages = new MessageOptions { DataEvents = new DataEventOptions(4, 4) },
+            }
+        );
+        using var release = new ManualResetEventSlim();
+        int blocked = 0,
+            closed = 0;
+        server.DataReceived += (_, _) =>
+        {
+            Interlocked.Increment(ref blocked);
+            release.Wait(5000);
+        };
+        server.SessionClosed += (_, _) => Interlocked.Increment(ref closed);
+        await server.StartAsync();
+        using var peer = new TcpClient { ReceiveBufferSize = 1024 };
+        try
+        {
+            await peer.ConnectAsync(IPAddress.Loopback, server.LocalEndPoint!.Port);
+            await peer.GetStream().WriteAsync(new byte[] { 1 }, 0, 1);
+            await UntilAsync(() => Volatile.Read(ref blocked) == 1, "idle callback blocked");
+            var session = server.Sessions.Single();
+            var writing = session.SendAsync(new byte[8 * 1024 * 1024]);
+            var queued = session.SendAsync(new byte[1]);
+            await UntilAsync(() => Volatile.Read(ref closed) == 1, "idle during callback");
+            Check(
+                (await writing).Status == SendStatus.Unknown
+                    && (await queued).Status == SendStatus.Unavailable
+                    && session.Info.Activity!.LastSentAt == null,
+                "partial write does not refresh"
+            );
+            Check(
+                server.SessionCount == 0
+                    && server.Statistics.SendQueueLength == 0
+                    && server.Statistics.DataEventWorkers > 0,
+                "idle drain"
+            );
+        }
+        finally
+        {
+            release.Set();
+            await server.StopAsync();
+        }
+        await UntilAsync(() => server.Statistics.DataEventWorkers == 0, "idle event worker exit");
+    }
+
+    /// <summary>
+    /// 多轮批量超时后并发断开、停止和释放，核对扫描、会话终态和进程句柄趋势
+    /// </summary>
+    /// <returns>批量生命周期验证任务</returns>
+    private static async Task CheckIdleRacesAsync()
+    {
+        const int size = 24;
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        using var server = new TcpSocketServer(
+            new TcpServerOptions(new IPEndPoint(IPAddress.Loopback, 0))
+            {
+                SessionIdleTimeout = TimeSpan.FromMilliseconds(250),
+            }
+        );
+        var closed = new System.Collections.Concurrent.ConcurrentQueue<Guid>();
+        server.SessionClosed += (_, e) => closed.Enqueue(e.Session.Info.Id);
+        var handles = new int[6];
+        var threads = new int[6];
+        for (int round = 0; round < handles.Length; round++)
+        {
+            await server.StartAsync();
+            var peers = Enumerable.Range(0, size).Select(_ => new TcpClient()).ToArray();
+            try
+            {
+                int port = server.LocalEndPoint!.Port;
+                await Task.WhenAll(peers.Select(p => p.ConnectAsync(IPAddress.Loopback, port)));
+                await UntilAsync(() => server.SessionCount == size, "idle batch accepted");
+                var sessions = server.Sessions;
+                var scan = server.IdleScan;
+                Check(!scan.IsCompleted, "scan running");
+                if (round % 2 == 0)
+                    await UntilAsync(() => server.SessionCount == 0, "idle batch expired");
+                else
+                {
+                    await Task.Delay(245);
+                    var disconnect = Task.Run(() =>
+                        Task.WhenAll(sessions.Select(s => s.StopAsync()))
+                    );
+                    var stop = Task.Run(() => server.StopAsync());
+                    if (round == handles.Length - 1)
+                        server.Dispose();
+                    await Task.WhenAll(disconnect, stop);
+                }
+                await server.StopAsync();
+                Check(
+                    scan.IsCompleted
+                        && server.SessionCount == 0
+                        && sessions.All(s =>
+                            s.StopAsync().IsCompleted && s.State == ConnectionState.Stopped
+                        )
+                        && closed.Count == size * (round + 1)
+                        && closed.Distinct().Count() == closed.Count,
+                    "idle batch tasks and close count"
+                );
+                foreach (var peer in peers)
+                    Check(
+                        await peer.GetStream().ReadAsync(new byte[1], 0, 1) == 0,
+                        "idle socket EOF"
+                    );
+            }
+            finally
+            {
+                foreach (var peer in peers)
+                    peer.Dispose();
+            }
+            // 首两轮分别预热超时和并发停止，统一在终结器排空后采样进程资源。
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            process.Refresh();
+            threads[round] = process.Threads.Count;
+            handles[round] = process.HandleCount;
+        }
+        Console.WriteLine(
+            $"S04 sessions closed={closed.Count}, handles={string.Join(",", handles)}, threads={string.Join(",", threads)}"
+        );
+        Check(handles[handles.Length - 1] <= handles[1] + size, "idle handle growth");
     }
     #endregion
 

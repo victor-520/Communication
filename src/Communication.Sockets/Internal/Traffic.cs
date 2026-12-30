@@ -88,6 +88,11 @@ internal sealed class Traffic
 
     #region Prop
     /// <summary>
+    /// 仅服务端单会话持有，汇总计数不更新活动
+    /// </summary>
+    internal SessionActivity? Activity { get; init; }
+
+    /// <summary>
     /// 各项累计值的快照
     /// </summary>
     internal SocketStatistics Snapshot => Capture(null, 0);
@@ -247,6 +252,7 @@ internal sealed class Traffic
     /// <param name="count">已读取字节数</param>
     internal void Received(int count)
     {
+        Activity?.Received();
         Interlocked.Add(ref _received, count);
         _total?.Received(count);
     }

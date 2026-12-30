@@ -57,6 +57,11 @@ public sealed class TcpSession : ITcpSession, IDisposable
     private readonly object _gate = new();
 
     /// <summary>
+    /// 区分空闲回收与调用方主动停止
+    /// </summary>
+    private bool _expired;
+
+    /// <summary>
     /// 完成下线通知后结束
     /// </summary>
     private readonly TaskCompletionSource<bool> _done = new(
@@ -111,9 +116,12 @@ public sealed class TcpSession : ITcpSession, IDisposable
             (IPEndPoint)socket.LocalEndPoint!,
             (IPEndPoint)socket.RemoteEndPoint!,
             DateTimeOffset.UtcNow
-        );
+        )
+        {
+            Activity = new SessionActivity(options.SessionIdleMode),
+        };
         _socket = socket;
-        _traffic = new Traffic(total);
+        _traffic = new Traffic(total) { Activity = Info.Activity };
         _options = options;
         _queue = new SendQueue(socket, options.Queue, _traffic.Sent, traffic: _traffic);
         _router = new MessageRouter(_queue, options.Messages, _traffic);
@@ -134,11 +142,7 @@ public sealed class TcpSession : ITcpSession, IDisposable
     {
         lock (_gate)
         {
-            if (_state == ConnectionState.Active && !_stop.IsCancellationRequested)
-            {
-                _stop.Cancel();
-                _router.Close();
-            }
+            RequestStop();
         }
         return SocketPlatform.WaitAsync(_done.Task, cancellationToken);
     }
@@ -179,6 +183,37 @@ public sealed class TcpSession : ITcpSession, IDisposable
     #endregion
 
     #region 会话运行
+    /// <summary>
+    /// 在会话锁内撤销收发和等待请求，兼容通道尚未注册取消回调的情况
+    /// </summary>
+    private void RequestStop()
+    {
+        if (_state != ConnectionState.Active || _stop.IsCancellationRequested)
+            return;
+        _stop.Cancel();
+        _router.Close();
+    }
+
+    /// <summary>
+    /// 复核活动后沿用主动停止路径，诊断及下线由会话任务统一通知
+    /// </summary>
+    /// <param name="now">本轮扫描的单调时间戳</param>
+    /// <param name="timeout">允许的空闲时长</param>
+    internal void ExpireIfIdle(long now, TimeSpan timeout)
+    {
+        lock (_gate)
+        {
+            if (
+                _state != ConnectionState.Active
+                || _stop.IsCancellationRequested
+                || !Info.Activity!.TryExpire(now, timeout)
+            )
+                return;
+            _expired = true;
+            RequestStop();
+        }
+    }
+
     /// <summary>
     /// 上线后交付数据，退出时移除会话并通知服务端
     /// </summary>
@@ -240,6 +275,13 @@ public sealed class TcpSession : ITcpSession, IDisposable
             )
                 _traffic.ReceiveErrors();
             owner.Remove(this);
+            if (_expired)
+                Report(
+                    new CommunicationException(
+                        CommunicationError.SessionIdleTimeout,
+                        $"服务端会话空闲超时，策略 {_options.SessionIdleMode}，期限 {_options.SessionIdleTimeout}。"
+                    )
+                );
             if (error != null)
                 Report(
                     error as CommunicationException

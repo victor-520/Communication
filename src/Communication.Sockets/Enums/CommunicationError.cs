@@ -59,4 +59,9 @@ public enum CommunicationError
     /// 数据事件队列满载或后台分发资源不足
     /// </summary>
     DataEventCapacity = 10,
+
+    /// <summary>
+    /// 服务端会话达到配置的空闲期限
+    /// </summary>
+    SessionIdleTimeout = 11,
 }

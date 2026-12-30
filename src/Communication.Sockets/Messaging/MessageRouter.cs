@@ -336,6 +336,7 @@ internal sealed class MessageRouter
         {
             if (_closed)
                 return;
+            _traffic.Activity?.Close();
             _closed = true;
             Events?.Close();
             foreach (var entry in _pending.Values)
@@ -392,6 +393,7 @@ internal sealed class MessageRouter
         _traffic.MessagesReceived();
         if (frame.Length == 0 && !_options.DeliverEmpty)
             return;
+        _traffic.Activity?.Routed();
         try
         {
             if (_heartbeat != null && _heartbeat.Match(frame))

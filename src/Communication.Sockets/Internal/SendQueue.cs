@@ -479,6 +479,8 @@ internal sealed class SendQueue
                 sent == request.Data.Length && request.Interruption == null
                     ? SendStatus.Sent
                     : (sent != 0 || inFlight ? SendStatus.Unknown : reason);
+            if (status == SendStatus.Sent)
+                _traffic?.Activity?.Sent();
             request.Data = Array.Empty<byte>();
             request.Result.SetResult(
                 new SendResult(status, sent, status == SendStatus.Sent ? status : reason, failure)

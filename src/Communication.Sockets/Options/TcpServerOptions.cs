@@ -17,6 +17,36 @@ public sealed class TcpServerOptions
 
 
     #region Prop
+    private readonly TimeSpan? _sessionIdleTimeout;
+
+    /// <summary>
+    /// 会话空闲期限，默认 null 关闭，启用时至少 1 毫秒。按建连或最近一次符合策略的收发计时，
+    /// 每隔期限的四分之一检查一次（间隔限制在 10 至 1000 毫秒）。独立于 TCP KeepAlive 和半包期限
+    /// </summary>
+    public TimeSpan? SessionIdleTimeout
+    {
+        get => _sessionIdleTimeout;
+        init =>
+            _sessionIdleTimeout =
+                value < TimeSpan.FromMilliseconds(1)
+                    ? throw new ArgumentOutOfRangeException(nameof(SessionIdleTimeout))
+                    : value;
+    }
+
+    private readonly SessionIdleMode _sessionIdleMode;
+
+    /// <summary>
+    /// 默认按接收字节判断，只有显式选择双向模式才允许本地发送延长期限
+    /// </summary>
+    public SessionIdleMode SessionIdleMode
+    {
+        get => _sessionIdleMode;
+        init =>
+            _sessionIdleMode = value is SessionIdleMode.ReceiveOnly or SessionIdleMode.Bidirectional
+                ? value
+                : throw new ArgumentOutOfRangeException(nameof(SessionIdleMode));
+    }
+
     /// <summary>
     /// 各会话独立使用的消息策略
     /// </summary>

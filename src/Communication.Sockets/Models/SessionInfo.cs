@@ -38,9 +38,14 @@ public sealed class SessionInfo
     public IPEndPoint RemoteEndPoint => Guard.Copy(_remote, nameof(RemoteEndPoint));
 
     /// <summary>
-    /// 连接建立时刻
+    /// 连接建立时刻，库创建的会话使用 UTC
     /// </summary>
     public DateTimeOffset ConnectedAt { get; }
+
+    /// <summary>
+    /// 服务端接入会话的实时活动记录，客户端和手工创建的身份快照为空
+    /// </summary>
+    public SessionActivity? Activity { get; internal init; }
     #endregion
 
 
