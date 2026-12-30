@@ -36,12 +36,12 @@ public enum CommunicationError
     Decode = 5,
 
     /// <summary>
-    /// 事件订阅者同步抛出异常
+    /// 事件订阅者或协议回调异常
     /// </summary>
     Callback = 6,
 
     /// <summary>
-    /// 应用层心跳连续失败
+    /// 完整发送后连续等待心跳应答超时
     /// </summary>
     Heartbeat = 7,
 
@@ -64,4 +64,9 @@ public enum CommunicationError
     /// 服务端会话达到配置的空闲期限
     /// </summary>
     SessionIdleTimeout = 11,
+
+    /// <summary>
+    /// 心跳未获得发送容量或写入前排队超时
+    /// </summary>
+    HeartbeatQueue = 12,
 }

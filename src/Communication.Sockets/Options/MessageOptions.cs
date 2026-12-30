@@ -141,14 +141,19 @@ public sealed class HeartbeatOptions
 {
     #region Prop
     /// <summary>
-    /// 专用探测报文的内部副本
+    /// 根据本轮编号生成报文，固定模式始终返回构造时的副本
     /// </summary>
-    internal byte[] Packet { get; }
+    internal Func<long, byte[]> CreatePacket { get; private init; } = null!;
 
     /// <summary>
-    /// 识别保留的心跳响应，禁止与业务帧重叠
+    /// 仅对保留的心跳响应返回编号，固定模式以零表示匹配
     /// </summary>
-    internal Func<DataReceivedEventArgs, bool> Match { get; }
+    internal Func<DataReceivedEventArgs, long?> ReadId { get; private init; } = null!;
+
+    /// <summary>
+    /// 是否按独立流水号区分探测轮次
+    /// </summary>
+    internal bool Correlated { get; private init; }
 
     /// <summary>
     /// 首次探测前及上轮结束后的等待时间
@@ -156,12 +161,12 @@ public sealed class HeartbeatOptions
     public TimeSpan Interval { get; }
 
     /// <summary>
-    /// 单次探测期限，含发送时间
+    /// 固定模式含排队及写入，关联模式从确认完整发送后开始计时
     /// </summary>
     public TimeSpan Timeout { get; }
 
     /// <summary>
-    /// 关闭连接前允许达到的连续失败次数
+    /// 连续应答超时断开阈值，匹配成功清零，本地拥塞和回调异常不计数
     /// </summary>
     public int FailureLimit { get; }
     #endregion
@@ -171,7 +176,7 @@ public sealed class HeartbeatOptions
     /// 启用由调用方明确指定的应用层心跳
     /// </summary>
     /// <param name="packet">安全的探测指令，按原样发送</param>
-    /// <param name="match">心跳专用识别条件</param>
+    /// <param name="match">心跳专用识别条件，相同应答无法区分轮次</param>
     /// <param name="interval">发送间隔</param>
     /// <param name="timeout">单次期限</param>
     /// <param name="failureLimit">断开阈值</param>
@@ -182,10 +187,24 @@ public sealed class HeartbeatOptions
         TimeSpan timeout,
         int failureLimit = 1
     )
+        : this(interval, timeout, failureLimit)
     {
         Guard.Stream(packet, 0, packet?.Length ?? 0);
-        Packet = (byte[])packet!.Clone();
-        Match = match ?? throw new ArgumentNullException(nameof(match));
+        if (match == null)
+            throw new ArgumentNullException(nameof(match));
+        var copy = (byte[])packet!.Clone();
+        CreatePacket = _ => copy;
+        ReadId = frame => match(frame) ? 0L : null;
+    }
+
+    /// <summary>
+    /// 校验两种探测模式共用的时间和次数限制
+    /// </summary>
+    /// <param name="interval">轮间等待时间</param>
+    /// <param name="timeout">单轮期限</param>
+    /// <param name="failureLimit">断开阈值</param>
+    private HeartbeatOptions(TimeSpan interval, TimeSpan timeout, int failureLimit)
+    {
         Interval = Guard.Duration(interval, nameof(interval));
         Timeout = Guard.Duration(timeout, nameof(timeout));
         FailureLimit =
@@ -193,5 +212,30 @@ public sealed class HeartbeatOptions
                 ? failureLimit
                 : throw new ArgumentOutOfRangeException(nameof(failureLimit));
     }
+    #endregion
+
+    #region 关联探测
+    /// <summary>
+    /// 使用独立的心跳帧类型和跨重连递增的流水号，隔离迟到及重复应答
+    /// </summary>
+    /// <param name="createPacket">将本轮编号无损编码到非空报文，不得截断或复用编号</param>
+    /// <param name="readId">仅对心跳应答返回回显编号，业务和上报返回空，非法心跳可返回零</param>
+    /// <param name="interval">首轮及上轮结束后的等待时间</param>
+    /// <param name="timeout">完整提交后的应答期限，排队及写入另受发送队列期限约束</param>
+    /// <param name="failureLimit">连续应答超时断开阈值，默认一次</param>
+    /// <returns>可在重连时复用的心跳配置</returns>
+    public static HeartbeatOptions CreateCorrelated(
+        Func<long, byte[]> createPacket,
+        Func<DataReceivedEventArgs, long?> readId,
+        TimeSpan interval,
+        TimeSpan timeout,
+        int failureLimit = 1
+    ) =>
+        new(interval, timeout, failureLimit)
+        {
+            CreatePacket = createPacket ?? throw new ArgumentNullException(nameof(createPacket)),
+            ReadId = readId ?? throw new ArgumentNullException(nameof(readId)),
+            Correlated = true,
+        };
     #endregion
 }

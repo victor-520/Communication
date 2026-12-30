@@ -194,7 +194,18 @@ await link.DisconnectAsync();
 
 ReconnectOptions 默认关闭。maxAttempts 为额外尝试次数，Unlimited 为 true 时忽略次数。RetryInitial 默认 false，开启后 ConnectAsync 会等待首次成功、取消或预算耗尽。Delay 默认 1 秒，Exponential 默认 false，开启后每次翻倍。MaxDelay 同时限制基础间隔和扰动结果，Jitter 取 0 到 1。StablePeriod 默认零，设为正值可防止刚连上就断开时反复重置预算。每次连接独立使用 ConnectTimeout。StateChanged 通知 Reconnecting、Connected、Faulted 或 Disconnected，连续失败保持重连状态，可通过 Diagnostic 和统计观察各次尝试。
 
-KeepAlive 只配置 TCP 系统保活。应用层心跳默认关闭，显式配置 TcpClientOptions.Heartbeat = new HeartbeatOptions(packet, match, interval, timeout, failureLimit) 才会发送。首轮和后续轮次先等 interval，单轮 timeout 包含发送。保留的心跳响应优先消费，不进入业务匹配和普通通知，迟到的同类响应也不会交给业务。成功重置失败计数，连续达到 failureLimit（默认 1）报告 Heartbeat 并断开，是否恢复由 Reconnect 决定。仅在设备支持独立、安全且可与业务交错的探测指令时启用。相同探测应答无法区分轮次，若协议要求严格逐轮对应，请使用单次失败即断开的策略。
+KeepAlive 只配置 TCP 系统保活。应用层心跳默认关闭。仅当协议有可靠帧边界，允许探测与业务交错，并能独立识别心跳应答时才配置 `TcpClientOptions.Heartbeat`。每条连接只有一个探测循环，上线通知完成及每轮结束后先等 `interval`。重连创建新等待槽，连续失败从零开始，未完成的业务指令不重发。
+
+| 模式 | 轮次识别 | 超时范围 |
+| --- | --- | --- |
+| `new HeartbeatOptions(packet, match, interval, timeout, failureLimit)` | 沿用固定报文和专用匹配条件。相同应答无法区分轮次，迟到或重复帧可能完成下一轮。设为一次超时即断开可减少风险，无法防止重复应答 | `timeout` 包含排队、写入和等待应答，发送还受 `QueueOptions.SendTimeout` 限制 |
+| `HeartbeatOptions.CreateCorrelated(createPacket, readId, interval, timeout, failureLimit)` | 每轮以独立的 long 编号生成非空报文，仅接受当前编号。编号在同一库实例内跨连接分配，可跳号，进程重启后可能复用 | 排队和写入共用 `QueueOptions.SendTimeout`，确认完整提交后启动 `timeout` |
+
+关联模式须无损编码和回显编号。协议还须通过独立帧类型或保留编号范围区分业务与心跳。例如，先判断操作码，再由 `readId` 对心跳返回回显编号，对损坏的心跳返回 0，对业务响应及上报返回 null。只按编号判断会误消费同号业务。解析器在读取线程对每帧调用，生成器和解析器均须快速返回，不能同步等待断开。跨进程重放需要协议另行校验会话身份。
+
+- 开始写入前不匹配。写入期间可暂存首个匹配应答，完整提交后才算成功。保留的心跳帧即使迟到、重复、编号错误或当前没有探测，也不进入业务匹配、收件箱或数据事件。
+- 完整发送后应答超时累计一次，成功清零。连续达到 `failureLimit`（默认 1）报告 `Heartbeat` 并断开，按现有重连预算恢复。写入失败或在途结果未知按 `Send` 关闭连接，不等待心跳阈值。
+- 容量不足或写入前排队超时报告 `HeartbeatQueue`。生成失败或解析异常报告 `Callback`，无法分类的帧丢弃。解析异常后本轮仍可接受正确应答。这些本地异常不增加或清零连续超时次数，持续发生时无法据此判断远端存活，调用方应监控诊断。
 
 ## 观察与故障
 

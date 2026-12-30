@@ -70,6 +70,11 @@ internal static class Program
             await CheckRecoveryAsync(local);
             Console.WriteLine("P4 heartbeat");
             await CheckHeartbeatAsync(local);
+            Console.WriteLine("S07 correlated heartbeat");
+            await CheckProbeRoundsAsync(local);
+            await CheckProbeShutdownAsync(local);
+            await CheckProbeQueueAsync(local);
+            await CheckProbeWriteFailureAsync();
         }
         finally
         {
@@ -3198,6 +3203,357 @@ internal static class Program
         await UntilAsync(() => Volatile.Read(ref failures) == 1, "heartbeat failure");
         Check(client.State == ConnectionState.Faulted, "heartbeat closed");
         await client.StopAsync();
+    }
+
+    /// <summary>
+    /// 用类型字节区分心跳、业务与上报，即使编号相同也不能互相完成
+    /// </summary>
+    /// <param name="kind">协议帧类型</param>
+    /// <param name="id">被回显的编号</param>
+    /// <returns>九字节定长帧</returns>
+    private static byte[] ProbeFrame(byte kind, long id) =>
+        new[] { kind }.Concat(BitConverter.GetBytes(id)).ToArray();
+
+    /// <summary>
+    /// 验证失败重置、跨轮隔离、业务乱序与重连预算
+    /// </summary>
+    /// <param name="listener">回环监听器</param>
+    /// <returns>新旧会话的分流验收任务</returns>
+    private static async Task CheckProbeRoundsAsync(TcpListener listener)
+    {
+        int attempts = 0,
+            failures = 0,
+            reports = 0,
+            business = 0;
+        var options = new TcpClientOptions(
+            (IPEndPoint)listener.LocalEndpoint,
+            reconnect: new ReconnectOptions(2, TimeSpan.FromMilliseconds(30))
+            {
+                StablePeriod = TimeSpan.FromMinutes(1),
+                Exponential = true,
+                Jitter = 0.2,
+            },
+            decoderFactory: () => new FixedLengthFrameDecoder(9)
+        )
+        {
+            Heartbeat = HeartbeatOptions.CreateCorrelated(
+                id => ProbeFrame(1, id),
+                e => e.Data[0] == 2 ? BitConverter.ToInt64(e.Data, 1) : null,
+                TimeSpan.FromMilliseconds(50),
+                TimeSpan.FromMilliseconds(250),
+                2
+            ),
+            Messages = new MessageOptions(receiveCapacity: 8)
+            {
+                Correlation = e =>
+                {
+                    Interlocked.Increment(ref business);
+                    return e.Data[0] == 4 ? BitConverter.ToInt64(e.Data, 1) : null;
+                },
+                IsolatedRequestId = b => BitConverter.ToInt64(b, 1),
+            },
+        };
+        using var client = new TcpSocketClient(
+            options,
+            (o, t) =>
+                Interlocked.Increment(ref attempts) == 2
+                    ? throw new SocketException()
+                    : SocketPlatform.ConnectAsync(o, t)
+        );
+        client.Diagnostic += (_, e) =>
+        {
+            if (e.Error.Error == CommunicationError.Heartbeat)
+                Interlocked.Increment(ref failures);
+        };
+        client.DataReceived += (_, _) => Interlocked.Increment(ref reports);
+        async Task<long> NextAsync(NetworkStream stream)
+        {
+            var frame = await ReadAsync(stream, 9);
+            Check(frame[0] == 1, "probe type, no business replay");
+            return BitConverter.ToInt64(frame, 1);
+        }
+        await client.ConnectAsync();
+        using var peer = await listener.AcceptTcpClientAsync();
+        var wire = peer.GetStream();
+        var oldSession = client.CurrentSession!.Id;
+        var inbox = client.Inbox!;
+        long first = await NextAsync(wire);
+        long second = await NextAsync(wire);
+        Check(second > first, "new probe after one miss");
+        Task<DataReceivedEventArgs> Query(long id) =>
+            client.RequestAsync(
+                ProbeFrame(3, id),
+                _ => true,
+                TimeSpan.FromSeconds(3),
+                correlationId: id
+            );
+        var a = Query(second);
+        var b = Query(second + 1);
+        Check(
+            (await ReadAsync(wire, 18)).SequenceEqual(
+                ProbeFrame(3, second).Concat(ProbeFrame(3, second + 1))
+            ),
+            "parallel queries"
+        );
+        var frames = ProbeFrame(2, first)
+            .Concat(ProbeFrame(4, second + 1))
+            .Concat(ProbeFrame(5, second))
+            .Concat(ProbeFrame(2, second))
+            .Concat(ProbeFrame(2, second))
+            .Concat(ProbeFrame(4, second))
+            .ToArray();
+        await wire.WriteAsync(frames, 0, frames.Length);
+        Check(
+            (await a).Data.SequenceEqual(ProbeFrame(4, second))
+                && (await b).Data.SequenceEqual(ProbeFrame(4, second + 1)),
+            "business overlap"
+        );
+        await UntilAsync(() => Volatile.Read(ref reports) == 1, "report during probe");
+        Check(
+            inbox.TryRead(out var item) && item!.Data[0] == 5 && inbox.Count == 0,
+            "report only in inbox"
+        );
+        long third = await NextAsync(wire);
+        long fourth = await NextAsync(wire);
+        Check(
+            fourth > third && third > second && client.CurrentSession!.Id == oldSession,
+            "success reset misses"
+        );
+        var stale = ProbeFrame(2, third)
+            .Concat(ProbeFrame(2, second))
+            .Concat(ProbeFrame(2, -1))
+            .ToArray();
+        await wire.WriteAsync(stale, 0, stale.Length);
+        using var restored = await listener.AcceptTcpClientAsync();
+        Check(failures == 1 && !wire.DataAvailable, "two misses despite stale and wrong IDs");
+        Check(business == 3 && reports == 1, "reserved frames stay private");
+        var fresh = restored.GetStream();
+        long fifth = await NextAsync(fresh);
+        Check(
+            client.CurrentSession!.Id != oldSession
+                && fifth > fourth
+                && client.Statistics.ReconnectAttempts == 2,
+            "recovered after failed dial"
+        );
+        await fresh.WriteAsync(ProbeFrame(2, fourth), 0, 9);
+        Check(await NextAsync(fresh) > fifth, "new session gets full failure budget");
+        await UntilAsync(() => Volatile.Read(ref failures) == 2, "old session replay rejected");
+        await client.StopAsync();
+        Check(
+            !fresh.DataAvailable
+                && attempts == 3
+                && reports == 1
+                && client.Statistics.ReconnectAttempts == 2,
+            "bounded retries"
+        );
+    }
+
+    /// <summary>
+    /// 核验回调异常隔离、反复替换连接和释放时撤销探测
+    /// </summary>
+    /// <param name="listener">回环监听器</param>
+    /// <returns>连接代次及停止验收任务</returns>
+    private static async Task CheckProbeShutdownAsync(TcpListener listener)
+    {
+        int calls = 0,
+            errors = 0;
+        using var client = new TcpSocketClient(
+            new TcpClientOptions(
+                (IPEndPoint)listener.LocalEndpoint,
+                decoderFactory: () => new FixedLengthFrameDecoder(9),
+                reconnect: new ReconnectOptions(1, TimeSpan.FromMilliseconds(50))
+            )
+            {
+                Heartbeat = HeartbeatOptions.CreateCorrelated(
+                    id =>
+                        Interlocked.Increment(ref calls) == 1
+                            ? throw new InvalidOperationException("private")
+                            : ProbeFrame(1, id),
+                    e =>
+                        e.Data[0] == 9 ? throw new FormatException("private")
+                        : e.Data[0] == 2 ? BitConverter.ToInt64(e.Data, 1)
+                        : null,
+                    TimeSpan.FromMilliseconds(40),
+                    TimeSpan.FromMilliseconds(150)
+                ),
+            }
+        );
+        client.Diagnostic += (_, e) =>
+        {
+            if (
+                e.Error.Error == CommunicationError.Callback
+                && !e.Error.ToString().Contains("private")
+            )
+                Interlocked.Increment(ref errors);
+        };
+        await client.ConnectAsync();
+        for (int i = 0; i < 5; i++)
+        {
+            using var peer = await listener.AcceptTcpClientAsync();
+            var wire = peer.GetStream();
+            var frame = await ReadAsync(wire, 9);
+            if (i == 0)
+            {
+                await wire.WriteAsync(ProbeFrame(9, 0), 0, 9);
+                await UntilAsync(() => Volatile.Read(ref errors) == 2, "safe probe callbacks");
+                frame = await ReadAsync(wire, 9);
+                frame[0] = 2;
+                await wire.WriteAsync(frame, 0, 9);
+                await ReadAsync(wire, 9);
+            }
+            if (i < 4)
+                await client.ReconnectAsync();
+            else
+            {
+                client.Dispose();
+                await client.StopAsync();
+                int stopped = Volatile.Read(ref calls);
+                await Task.Delay(220);
+                Check(
+                    calls == stopped
+                        && client.State == ConnectionState.Disposed
+                        && !wire.DataAvailable,
+                    "disposed monitor stopped"
+                );
+            }
+        }
+        Check(client.Statistics.ReconnectAttempts == 0 && calls == 8, "one monitor per generation");
+    }
+
+    /// <summary>
+    /// 暂停写循环，区分容量拒绝、排队超时与完整发送后的应答期限
+    /// </summary>
+    /// <param name="listener">回环监听器</param>
+    /// <returns>本地拥塞恢复验收任务</returns>
+    private static async Task CheckProbeQueueAsync(TcpListener listener)
+    {
+        var ep = (IPEndPoint)listener.LocalEndpoint;
+        using var socket = new Socket(
+            AddressFamily.InterNetwork,
+            SocketType.Stream,
+            ProtocolType.Tcp
+        );
+        await socket.ConnectAsync(ep);
+        using var peer = await listener.AcceptTcpClientAsync();
+        var traffic = new Traffic();
+        var queue = new SendQueue(
+            socket,
+            new QueueOptions(capacity: 1, sendTimeout: TimeSpan.FromMilliseconds(700)),
+            traffic.Sent,
+            traffic: traffic
+        );
+        int rounds = 0,
+            congestion = 0;
+        long latest = 0;
+        var heartbeat = HeartbeatOptions.CreateCorrelated(
+            id =>
+            {
+                Interlocked.Exchange(ref latest, id);
+                Interlocked.Increment(ref rounds);
+                return ProbeFrame(1, id);
+            },
+            e => BitConverter.ToInt64(e.Data, 1),
+            TimeSpan.FromMilliseconds(40),
+            TimeSpan.FromMilliseconds(250)
+        );
+        var router = new MessageRouter(queue, new MessageOptions(), traffic, heartbeat);
+        using var stop = new CancellationTokenSource();
+        var blocker = queue.Submit(new byte[] { 1 }, 0, 1, stop.Token);
+        void Report(CommunicationException ex)
+        {
+            Check(ex.Error == CommunicationError.HeartbeatQueue, "queue diagnostic");
+            Interlocked.Increment(ref congestion);
+        }
+        var monitor = router.MonitorAsync(Task.CompletedTask, Report);
+        await router.MonitorAsync(Task.CompletedTask, Report);
+        Task writer = Task.CompletedTask;
+        try
+        {
+            await UntilAsync(() => Volatile.Read(ref congestion) >= 1, "full queue");
+            stop.Cancel();
+            Check((await blocker.Completion).Status == SendStatus.Canceled, "release queue");
+            int before = Volatile.Read(ref congestion);
+            await UntilAsync(
+                () => Volatile.Read(ref congestion) > before,
+                "probe expired in queue"
+            );
+            int queued = Volatile.Read(ref rounds);
+            await UntilAsync(() => Volatile.Read(ref rounds) > queued, "new queued probe");
+            await Task.Delay(310);
+            router.Route(
+                new DataReceivedEventArgs(ProbeFrame(2, Interlocked.Read(ref latest)), ep),
+                Report,
+                _ => throw new Exception("queued probe leak")
+            );
+            writer = queue.RunAsync();
+            var packet = await ReadAsync(peer.GetStream(), 9);
+            Check(!monitor.IsCompleted && rounds == queued + 1, "queue wait outside reply timeout");
+            await Task.Delay(100);
+            Check(rounds == queued + 1, "pre-write reply rejected");
+            router.Route(
+                new DataReceivedEventArgs(packet, ep),
+                Report,
+                _ => throw new Exception("probe leak")
+            );
+            await ReadAsync(peer.GetStream(), 9);
+        }
+        finally
+        {
+            router.Close();
+            await Task.WhenAll(writer, monitor);
+        }
+    }
+
+    /// <summary>
+    /// 在未连接的套接字上触发真实写入失败，不能等待多轮应答超时
+    /// </summary>
+    /// <returns>发送与探测任务均已观察到发送故障的验收任务</returns>
+    private static async Task CheckProbeWriteFailureAsync()
+    {
+        using var socket = new Socket(
+            AddressFamily.InterNetwork,
+            SocketType.Stream,
+            ProtocolType.Tcp
+        );
+        var traffic = new Traffic();
+        var queue = new SendQueue(socket, new QueueOptions(), traffic.Sent, traffic: traffic);
+        var router = new MessageRouter(
+            queue,
+            new MessageOptions(),
+            traffic,
+            new HeartbeatOptions(
+                new byte[] { 1 },
+                _ => false,
+                TimeSpan.FromMilliseconds(20),
+                TimeSpan.FromSeconds(2),
+                3
+            )
+        );
+        var writer = queue.RunAsync();
+        var monitor = router.MonitorAsync(
+            Task.CompletedTask,
+            _ => throw new Exception("unexpected queue rejection")
+        );
+        try
+        {
+            await Task.WhenAll(writer, monitor);
+            throw new Exception("send failure expected");
+        }
+        catch (CommunicationException ex) when (ex.Error == CommunicationError.Send)
+        {
+            Check(
+                writer.Exception?.InnerException
+                    is CommunicationException { Error: CommunicationError.Send }
+                    && monitor.Exception?.InnerException
+                        is CommunicationException { Error: CommunicationError.Send }
+                    && traffic.Snapshot.SendFailures == 1,
+                "send failure distinct from missed reply"
+            );
+        }
+        finally
+        {
+            router.Close();
+        }
     }
     #endregion
 

@@ -69,7 +69,17 @@ internal sealed class MessageRouter
     /// <summary>
     /// 本轮探测的响应入口
     /// </summary>
-    private Pending? _probe;
+    private Probe? _probe;
+
+    /// <summary>
+    /// 同一库实例内跨路由递增，避免新连接复用旧探测号
+    /// </summary>
+    private static long _nextProbeId;
+
+    /// <summary>
+    /// 每个路由只允许启动一次在线探测
+    /// </summary>
+    private bool _monitorStarted;
 
     /// <summary>
     /// 关闭后拒绝登记
@@ -214,7 +224,7 @@ internal sealed class MessageRouter
                 await permission.ConfigureAwait(false);
                 acquired = true;
             }
-            return await ExchangeAsync(copy, match, correlationId ?? 0, false, deadline.Token)
+            return await ExchangeAsync(copy, match, correlationId ?? 0, deadline.Token)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
@@ -240,16 +250,14 @@ internal sealed class MessageRouter
     /// 先登记再提交，响应与取消共用单一完成源
     /// </summary>
     /// <param name="data">发送内容</param>
-    /// <param name="match">业务匹配器，探测时为空</param>
+    /// <param name="match">业务匹配器</param>
     /// <param name="key">关联键</param>
-    /// <param name="probe">是否使用独立探测槽</param>
-    /// <param name="token">本轮期限</param>
+    /// <param name="token">本轮取消令牌</param>
     /// <returns>成功匹配的帧</returns>
     private async Task<DataReceivedEventArgs> ExchangeAsync(
         byte[] data,
-        Func<DataReceivedEventArgs, bool>? match,
+        Func<DataReceivedEventArgs, bool> match,
         long key,
-        bool probe,
         CancellationToken token
     )
     {
@@ -261,20 +269,15 @@ internal sealed class MessageRouter
                 throw Offline();
             token.ThrowIfCancellationRequested();
             entry = new Pending(++_sequence, match);
-            if (probe)
-                _probe = entry;
-            else
+            if (_options.IsolatedRequestId != null)
             {
-                if (_options.IsolatedRequestId != null)
-                {
-                    if (key <= _highestId)
-                        throw new InvalidOperationException("隔离请求的流水号必须严格递增。");
-                    _highestId = key;
-                }
-                else if (_pending.ContainsKey(key))
-                    throw new InvalidOperationException("流水号已在使用。");
-                _pending.Add(key, entry);
+                if (key <= _highestId)
+                    throw new InvalidOperationException("隔离请求的流水号必须严格递增。");
+                _highestId = key;
             }
+            else if (_pending.ContainsKey(key))
+                throw new InvalidOperationException("流水号已在使用。");
+            _pending.Add(key, entry);
             completion = _traffic
                 .Track(
                     _send.Submit(data, 0, data.Length, token, writing: () => entry.Writing = true)
@@ -308,7 +311,7 @@ internal sealed class MessageRouter
             catch (OperationCanceledException)
             {
                 // 仅完整发送且已永久排除编号复用时，才可保留业务连接。
-                if (!probe && _options.IsolatedRequestId == null)
+                if (_options.IsolatedRequestId == null)
                     Close();
                 throw;
             }
@@ -316,12 +319,7 @@ internal sealed class MessageRouter
         finally
         {
             lock (_pending)
-            {
-                if (probe)
-                    _probe = null;
-                else
-                    _pending.Remove(key);
-            }
+                _pending.Remove(key);
         }
     }
 
@@ -346,7 +344,6 @@ internal sealed class MessageRouter
             Events?.Close();
             foreach (var entry in _pending.Values)
                 entry.Result.TrySetCanceled();
-            _probe?.Result.TrySetCanceled();
         }
         Inbox.Close();
         _stop.Cancel();
@@ -383,7 +380,7 @@ internal sealed class MessageRouter
     )
     {
         long version;
-        Pending? probe;
+        Probe? probe;
         bool hasRequests;
         long? highestId;
         lock (_pending)
@@ -391,7 +388,8 @@ internal sealed class MessageRouter
             if (_closed)
                 return;
             version = _sequence;
-            probe = _probe;
+            // 在协议回调前快照写入状态，排队期间收到的帧不能完成本轮。
+            probe = _probe?.Writing == true ? _probe : null;
             hasRequests = _pending.Count != 0;
             highestId = _highestId;
         }
@@ -399,14 +397,31 @@ internal sealed class MessageRouter
         if (frame.Length == 0 && !_options.DeliverEmpty)
             return;
         _traffic.Activity?.Routed();
-        try
+        if (_heartbeat != null)
         {
-            if (_heartbeat != null && _heartbeat.Match(frame))
+            long? id;
+            try
             {
-                if (probe?.Writing == true)
-                    probe.Result.TrySetResult(frame);
+                id = _heartbeat.ReadId(frame);
+            }
+            catch (Exception)
+            {
+                if (probe != null)
+                    probe.InvalidResponse = true;
+                report(
+                    new CommunicationException(CommunicationError.Callback, "心跳应答解析异常。")
+                );
                 return;
             }
+            if (id.HasValue)
+            {
+                if (probe != null && id.Value == probe.Id)
+                    probe.Result.TrySetResult(true);
+                return;
+            }
+        }
+        try
+        {
             long? key =
                 !hasRequests && !highestId.HasValue ? null
                 : _options.Correlation == null ? 0L
@@ -422,7 +437,7 @@ internal sealed class MessageRouter
                     if (key.Value <= highestId)
                         return;
                 }
-                else if (entry.Writing && entry.Version <= version && entry.Match!(frame))
+                else if (entry.Writing && entry.Version <= version && entry.Match(frame))
                 {
                     bool matched = entry.Result.TrySetResult(frame);
                     if (matched ? !_options.PublishResponses : highestId.HasValue)
@@ -449,15 +464,17 @@ internal sealed class MessageRouter
     /// 串行调度探测，达到连续失败阈值后中断当前连接
     /// </summary>
     /// <param name="opening">上线通知完成前不启动探测</param>
+    /// <param name="report">报告不要求断开的本地故障</param>
     /// <returns>随连接停止的探测任务</returns>
-    internal async Task MonitorAsync(Task opening)
+    internal async Task MonitorAsync(Task opening, Action<CommunicationException> report)
     {
         if (_heartbeat == null)
             return;
         lock (_pending)
         {
-            if (_closed)
+            if (_closed || _monitorStarted)
                 return;
+            _monitorStarted = true;
             _leases++;
         }
         int failures = 0;
@@ -467,28 +484,34 @@ internal sealed class MessageRouter
             while (true)
             {
                 await Task.Delay(_heartbeat.Interval, _stop.Token).ConfigureAwait(false);
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(
-                    _stop.Token,
-                    CancellationToken.None
-                );
-                timeout.CancelAfter(_heartbeat.Timeout);
+                _stop.Token.ThrowIfCancellationRequested();
+                long id = _heartbeat.Correlated ? Interlocked.Increment(ref _nextProbeId) : 0;
+                byte[] packet;
                 try
                 {
-                    await ExchangeAsync(_heartbeat.Packet, null, 0, true, timeout.Token)
-                        .ConfigureAwait(false);
-                    failures = 0;
+                    packet = _heartbeat.CreatePacket(id);
+                    Guard.Stream(packet, 0, packet?.Length ?? 0);
                 }
-                catch (Exception ex)
-                    when (ex is OperationCanceledException or CommunicationException)
+                catch (Exception)
                 {
-                    if (_stop.IsCancellationRequested)
-                        return;
-                    if (++failures >= _heartbeat.FailureLimit)
-                        throw new CommunicationException(
-                            CommunicationError.Heartbeat,
-                            "连续心跳失败。"
+                    if (!_stop.IsCancellationRequested)
+                        report(
+                            new CommunicationException(
+                                CommunicationError.Callback,
+                                "心跳报文生成异常。"
+                            )
                         );
+                    continue;
                 }
+                var success = await ProbeAsync(_heartbeat, packet!, id, report)
+                    .ConfigureAwait(false);
+                if (success == true)
+                    failures = 0;
+                else if (success == false && ++failures >= _heartbeat.FailureLimit)
+                    throw new CommunicationException(
+                        CommunicationError.Heartbeat,
+                        "心跳已发送，连续等待应答超时。"
+                    );
             }
         }
         catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
@@ -497,9 +520,136 @@ internal sealed class MessageRouter
             ReleaseLease();
         }
     }
+
+    /// <summary>
+    /// 在写入前登记独立槽，完整提交后才采纳应答或判定远端超时
+    /// </summary>
+    /// <param name="options">本连接的探测策略</param>
+    /// <param name="packet">本轮探测报文</param>
+    /// <param name="id">保留的探测编号</param>
+    /// <param name="report">本地排队异常的通知入口</param>
+    /// <returns>匹配成功返回真，应答超时返回假，无法判断时返回空</returns>
+    private async Task<bool?> ProbeAsync(
+        HeartbeatOptions options,
+        byte[] packet,
+        long id,
+        Action<CommunicationException> report
+    )
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(
+            _stop.Token,
+            CancellationToken.None
+        );
+        if (!options.Correlated)
+            deadline.CancelAfter(options.Timeout);
+        var probe = new Probe(id);
+        using var cancel = deadline.Token.Register(() => probe.Result.TrySetResult(false));
+        try
+        {
+            Task<SendResult> completion;
+            lock (_pending)
+            {
+                if (_closed)
+                    return null;
+                _probe = probe;
+                completion = _traffic
+                    .Track(
+                        _send.Submit(
+                            packet,
+                            0,
+                            packet.Length,
+                            deadline.Token,
+                            writing: () => probe.Writing = true
+                        )
+                    )
+                    .Completion;
+            }
+            var sent = await completion.ConfigureAwait(false);
+            // 主动关闭可先取消在途写入，再由队列完成清理。停止引起的取消不属于发送故障。
+            if (
+                sent.Reason == SendStatus.Unavailable
+                || (sent.Reason == SendStatus.Canceled && _stop.IsCancellationRequested)
+            )
+                return null;
+            if (sent.Status != SendStatus.Sent)
+            {
+                if (
+                    !probe.Writing
+                    && sent.Status
+                        is SendStatus.QueueFull
+                            or SendStatus.TimedOut
+                            or SendStatus.Canceled
+                )
+                {
+                    if (!_stop.IsCancellationRequested)
+                        report(
+                            new CommunicationException(
+                                CommunicationError.HeartbeatQueue,
+                                "心跳排队超时或发送容量不足。"
+                            )
+                        );
+                    return null;
+                }
+                throw new CommunicationException(
+                    CommunicationError.Send,
+                    "心跳写入失败或结果未知。"
+                );
+            }
+            if (_stop.IsCancellationRequested)
+                return null;
+            if (options.Correlated)
+                deadline.CancelAfter(options.Timeout);
+            if (await probe.Result.Task.ConfigureAwait(false))
+                return true;
+            return probe.InvalidResponse || _stop.IsCancellationRequested ? null : false;
+        }
+        finally
+        {
+            lock (_pending)
+                _probe = null;
+        }
+    }
     #endregion
 
     #region 嵌套类型
+    /// <summary>
+    /// 单轮心跳的独立应答槽，不占用业务编号或请求额度
+    /// </summary>
+    private sealed class Probe
+    {
+        #region Field
+        /// <summary>
+        /// 当前探测编号，固定模式使用零
+        /// </summary>
+        internal readonly long Id;
+
+        /// <summary>
+        /// 开始写入后才接受应答
+        /// </summary>
+        internal volatile bool Writing;
+
+        /// <summary>
+        /// 本轮解析异常时不能据此判定远端无响应
+        /// </summary>
+        internal volatile bool InvalidResponse;
+
+        /// <summary>
+        /// 首个匹配应答与期限竞争，延续不阻塞读取线程
+        /// </summary>
+        internal readonly TaskCompletionSource<bool> Result = new(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        #endregion
+
+        #region Ctor
+        /// <summary>
+        /// 固定本轮的关联条件
+        /// </summary>
+        /// <param name="id">探测编号</param>
+        internal Probe(long id) => Id = id;
+        #endregion
+    }
+
     /// <summary>
     /// 单个响应的竞争终点
     /// </summary>
@@ -519,7 +669,7 @@ internal sealed class MessageRouter
         /// <summary>
         /// 业务判定条件
         /// </summary>
-        internal readonly Func<DataReceivedEventArgs, bool>? Match;
+        internal readonly Func<DataReceivedEventArgs, bool> Match;
 
         /// <summary>
         /// 防止业务延续同步占用读取线程
@@ -535,7 +685,7 @@ internal sealed class MessageRouter
         /// </summary>
         /// <param name="version">登记顺序</param>
         /// <param name="match">业务条件</param>
-        internal Pending(long version, Func<DataReceivedEventArgs, bool>? match)
+        internal Pending(long version, Func<DataReceivedEventArgs, bool> match)
         {
             Version = version;
             Match = match;

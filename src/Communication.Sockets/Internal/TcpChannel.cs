@@ -26,7 +26,7 @@ internal static class TcpChannel
     /// <param name="messages">每会话的分帧期限及长度约束</param>
     /// <param name="report">会话诊断入口</param>
     /// <param name="token">本次停止令牌</param>
-    /// <returns>两个循环和所有发送请求退出的任务</returns>
+    /// <returns>读写循环、可选心跳及所有发送请求退出的任务</returns>
     internal static async Task RunAsync(
         Socket socket,
         SendQueue queue,
@@ -45,7 +45,7 @@ internal static class TcpChannel
         var send = queue.RunAsync();
         using var registration = token.Register(router.Close);
         var opening = opened();
-        var monitor = router.MonitorAsync(opening);
+        var monitor = router.MonitorAsync(opening, report);
         var receive = ReceiveAsync(
             socket,
             info,
