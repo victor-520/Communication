@@ -71,7 +71,7 @@ internal sealed class SendQueue
     /// <summary>
     /// 尚未完成清理的请求数
     /// </summary>
-    private int _pending;
+    private long _pending;
 
     /// <summary>
     /// 本通道独占的套接字
@@ -158,8 +158,19 @@ internal sealed class SendQueue
                     )
             )
                 return SendOperation.Rejected(SendStatus.QueueFull);
-            var request = new Request(data, offset, length, target) { Writing = writing };
-            _traffic?.SendQueueLength(1);
+            if (_traffic?.Reserve(length) is { } detail)
+                return SendOperation.Rejected(SendStatus.QueueFull, detail);
+            Request request;
+            try
+            {
+                request = new Request(data, offset, length, target, _traffic) { Writing = writing };
+            }
+            catch
+            {
+                _traffic?.Release(length);
+                throw;
+            }
+            _traffic?.SendQueued(1, length);
             _pending++;
             if (wait)
             {
@@ -268,7 +279,6 @@ internal sealed class SendQueue
                 if (list == null)
                     return;
                 list.Remove(request.Node);
-                _traffic?.SendQueueLength(-1);
                 if (list == _ready)
                     _bytes -= request.Data.Length;
                 else
@@ -297,9 +307,9 @@ internal sealed class SendQueue
                 item.Finish(SendStatus.Unavailable);
             foreach (var item in _waiting)
                 item.Finish(SendStatus.Unavailable);
-            _traffic?.SendQueueLength(-_ready.Count - _waiting.Count);
             _ready.Clear();
             _waiting.Clear();
+            _bytes = _waitingBytes = 0;
             _wake.TrySetResult(true);
             if (_pending == 0)
                 _drained.TrySetResult(true);
@@ -343,7 +353,7 @@ internal sealed class SendQueue
                     if (request != null)
                     {
                         _ready.RemoveFirst();
-                        _traffic?.SendQueueLength(-1);
+                        _traffic?.SendQueued(-1, -request.Data.Length);
                         _bytes -= request.Data.Length;
                         _active = request;
                         Promote();
@@ -388,6 +398,7 @@ internal sealed class SendQueue
                 if (request.Interruption != null)
                 {
                     _active = null;
+                    request.Release();
                     request.Result.TrySetResult(new SendResult(request.Interruption.Value, 0));
                     return;
                 }
@@ -415,8 +426,8 @@ internal sealed class SendQueue
                 request.Interruption != null || failure != null && sent != 0
                     ? SendStatus.Unknown
                     : reason;
+            request.Release();
             request.Result.TrySetResult(new SendResult(status, sent, reason, failure));
-            request.Data = Array.Empty<byte>();
         }
         if (failure != null && request.Interruption == null)
             _report?.Invoke(
@@ -481,7 +492,7 @@ internal sealed class SendQueue
                     : (sent != 0 || inFlight ? SendStatus.Unknown : reason);
             if (status == SendStatus.Sent)
                 _traffic?.Activity?.Sent();
-            request.Data = Array.Empty<byte>();
+            request.Release();
             request.Result.SetResult(
                 new SendResult(status, sent, status == SendStatus.Sent ? status : reason, failure)
             );
@@ -540,6 +551,11 @@ internal sealed class SendQueue
         internal byte[] Data;
 
         /// <summary>
+        /// 持有额度的计数器，释放后清空以防重复归还
+        /// </summary>
+        private Traffic? _owner;
+
+        /// <summary>
         /// 仅将待匹配项标为可接收响应，不调用业务委托
         /// </summary>
         internal Action? Writing;
@@ -583,8 +599,10 @@ internal sealed class SendQueue
         /// <param name="offset">起点</param>
         /// <param name="length">长度</param>
         /// <param name="target">独占的数据报目标</param>
-        internal Request(byte[] data, int offset, int length, IPEndPoint? target)
+        /// <param name="owner">复制前已预留发送额度的统计对象</param>
+        internal Request(byte[] data, int offset, int length, IPEndPoint? target, Traffic? owner)
         {
+            _owner = owner;
             Target = target;
             Data = new byte[length];
             Buffer.BlockCopy(data, offset, Data, 0, length);
@@ -593,14 +611,26 @@ internal sealed class SendQueue
         #endregion
 
 
-        #region 排队终止
+        #region 发送回收
+        /// <summary>
+        /// 在队列锁内解除副本引用，在途写入必须等系统调用完成
+        /// </summary>
+        internal void Release()
+        {
+            int length = Data.Length;
+            Data = Array.Empty<byte>();
+            _owner?.Release(length);
+            _owner = null;
+        }
+
         /// <summary>
         /// 结束尚未开始写入的请求
         /// </summary>
         /// <param name="reason">中断原因</param>
         internal void Finish(SendStatus reason)
         {
-            Data = Array.Empty<byte>();
+            _owner?.SendQueued(-1, -Data.Length);
+            Release();
             Admission.TrySetResult(reason);
             Result.SetResult(new SendResult(reason, 0));
         }

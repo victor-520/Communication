@@ -17,6 +17,24 @@ public sealed class TcpServerOptions
 
 
     #region Prop
+    /// <summary>
+    /// 服务端发送副本预算，单位为字节
+    /// </summary>
+    private readonly long _maxTotalSendBytes;
+
+    /// <summary>
+    /// 候位、排队和在途发送共享的字节上限，默认零表示禁用。启用时至少两字节，多会话下单连接最多占用向上取整的一半，超限立即返回 QueueFull
+    /// </summary>
+    public long MaxTotalSendBytes
+    {
+        get => _maxTotalSendBytes;
+        init =>
+            _maxTotalSendBytes =
+                value < 0 || value == 1
+                    ? throw new ArgumentOutOfRangeException(nameof(MaxTotalSendBytes))
+                    : value;
+    }
+
     private readonly TimeSpan? _sessionIdleTimeout;
 
     /// <summary>

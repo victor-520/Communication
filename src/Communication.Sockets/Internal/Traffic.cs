@@ -35,6 +35,41 @@ internal sealed class Traffic
     private long _sendQueueLength;
 
     /// <summary>
+    /// 同一服务端的发送计量共用此锁，锁内不复制数据、不进入队列或调用外部代码
+    /// </summary>
+    private readonly object _sendGate;
+
+    /// <summary>
+    /// 当前统计层的发送上限，根对象代表全局，子对象代表会话
+    /// </summary>
+    private readonly long _limit;
+
+    /// <summary>
+    /// 服务端分配给每个会话的最大份额
+    /// </summary>
+    private readonly long _sessionLimit;
+
+    /// <summary>
+    /// 正式队列和候位区合计字节数
+    /// </summary>
+    private long _queued;
+
+    /// <summary>
+    /// 尚未释放的全部发送预留字节数
+    /// </summary>
+    private long _reserved;
+
+    /// <summary>
+    /// 预留字节数历史峰值
+    /// </summary>
+    private long _peak;
+
+    /// <summary>
+    /// 共享预算及会话份额拒绝次数
+    /// </summary>
+    private long _budgetRejections;
+
+    /// <summary>
     /// 完整接收帧或数据报数量
     /// </summary>
     private long _messagesReceived;
@@ -101,10 +136,18 @@ internal sealed class Traffic
     #region Ctor
 
     /// <summary>
-    /// 建立独立计数器
+    /// 建立独立计数器，会话从服务端继承发送计量锁和额度
     /// </summary>
     /// <param name="total">需要同步累计的服务端统计</param>
-    internal Traffic(Traffic? total = null) => _total = total;
+    /// <param name="limit">全局发送预算，零表示禁用</param>
+    /// <param name="multiple">是否为其他会话保留额度</param>
+    internal Traffic(Traffic? total = null, long limit = 0, bool multiple = false)
+    {
+        _total = total;
+        _sendGate = total?._sendGate ?? new object();
+        _limit = total?._sessionLimit ?? (limit == 0 ? long.MaxValue : limit);
+        _sessionLimit = multiple && limit != 0 ? limit / 2 + limit % 2 : _limit;
+    }
     #endregion
 
     #region 统计快照
@@ -114,35 +157,108 @@ internal sealed class Traffic
     /// <param name="session">当前连接</param>
     /// <param name="clients">在线数量</param>
     /// <returns>独立统计快照</returns>
-    internal SocketStatistics Capture(SessionInfo? session, int clients) =>
-        new(
-            Interlocked.Read(ref _sent),
-            Interlocked.Read(ref _received),
-            Interlocked.Read(ref _rejected)
-        )
+    internal SocketStatistics Capture(SessionInfo? session, int clients)
+    {
+        lock (_sendGate)
+            return new(
+                Interlocked.Read(ref _sent),
+                Interlocked.Read(ref _received),
+                Interlocked.Read(ref _rejected)
+            )
+            {
+                RejectedDataEvents = Interlocked.Read(ref _eventRejected),
+                DiscardedDataEvents = Interlocked.Read(ref _eventDiscarded),
+                PendingDataEvents = Interlocked.Read(ref _eventPending),
+                DataEventWorkers = Interlocked.Read(ref _eventWorkers),
+                SendQueueLength = _sendQueueLength,
+                SendQueueBytes = _queued,
+                SendBufferBytes = _reserved,
+                PeakSendBufferBytes = _peak,
+                SendBudgetRejections = _budgetRejections,
+                MessagesReceived = Interlocked.Read(ref _messagesReceived),
+                SendFailures = Interlocked.Read(ref _sendFailures),
+                ReceiveErrors = Interlocked.Read(ref _receiveErrors),
+                ReconnectAttempts = Interlocked.Read(ref _reconnectAttempts),
+                DroppedMessages = Interlocked.Read(ref _droppedMessages),
+                ReceiveQueueLength = Interlocked.Read(ref _receiveQueueLength),
+                ClientCount = clients,
+                ConnectedDuration =
+                    session == null
+                        ? System.TimeSpan.Zero
+                        : System.TimeSpan.FromTicks(
+                            System.Math.Max(
+                                0,
+                                (System.DateTimeOffset.UtcNow - session.ConnectedAt).Ticks
+                            )
+                        ),
+            };
+    }
+    #endregion
+
+    #region 发送预算
+    /// <summary>
+    /// 在分配副本前同时检查会话和服务端剩余额度
+    /// </summary>
+    /// <param name="length">本次复制的字节数</param>
+    /// <returns>成功返回空，否则返回拒绝原因</returns>
+    internal string? Reserve(int length)
+    {
+        if (length < 0)
+            throw new System.ArgumentOutOfRangeException(nameof(length));
+        lock (_sendGate)
         {
-            RejectedDataEvents = Interlocked.Read(ref _eventRejected),
-            DiscardedDataEvents = Interlocked.Read(ref _eventDiscarded),
-            PendingDataEvents = Interlocked.Read(ref _eventPending),
-            DataEventWorkers = Interlocked.Read(ref _eventWorkers),
-            SendQueueLength = Interlocked.Read(ref _sendQueueLength),
-            MessagesReceived = Interlocked.Read(ref _messagesReceived),
-            SendFailures = Interlocked.Read(ref _sendFailures),
-            ReceiveErrors = Interlocked.Read(ref _receiveErrors),
-            ReconnectAttempts = Interlocked.Read(ref _reconnectAttempts),
-            DroppedMessages = Interlocked.Read(ref _droppedMessages),
-            ReceiveQueueLength = Interlocked.Read(ref _receiveQueueLength),
-            ClientCount = clients,
-            ConnectedDuration =
-                session == null
-                    ? System.TimeSpan.Zero
-                    : System.TimeSpan.FromTicks(
-                        System.Math.Max(
-                            0,
-                            (System.DateTimeOffset.UtcNow - session.ConnectedAt).Ticks
-                        )
-                    ),
-        };
+            bool local = length > _limit - _reserved;
+            if (local || (_total != null && length > _total._limit - _total._reserved))
+            {
+                _budgetRejections++;
+                if (_total != null)
+                    _total._budgetRejections++;
+                return local ? "会话发送预算不足。" : "服务端全局发送预算不足。";
+            }
+            AdjustReserved(length);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 副本构造失败或所有权终止时归还一次
+    /// </summary>
+    /// <param name="length">原始预留长度，部分写入不提前扣减</param>
+    internal void Release(int length)
+    {
+        lock (_sendGate)
+        {
+            if (length < 0 || length > _reserved - _queued)
+                throw new System.InvalidOperationException("发送额度归还不匹配。");
+            AdjustReserved(-length);
+        }
+    }
+
+    /// <summary>
+    /// 在共享锁内更新两个层级的占用和峰值
+    /// </summary>
+    /// <param name="delta">预留或释放的字节增量</param>
+    private void AdjustReserved(int delta)
+    {
+        _reserved += delta;
+        _peak = System.Math.Max(_peak, _reserved);
+        _total?.AdjustReserved(delta);
+    }
+
+    /// <summary>
+    /// 同步候位及正式队列存量，候位转正式时无需更新
+    /// </summary>
+    /// <param name="delta">消息数增量</param>
+    /// <param name="bytes">有效字节增量</param>
+    internal void SendQueued(int delta, int bytes)
+    {
+        lock (_sendGate)
+        {
+            _sendQueueLength += delta;
+            _queued += bytes;
+            _total?.SendQueued(delta, bytes);
+        }
+    }
     #endregion
 
     #region 流量累计
@@ -164,16 +280,6 @@ internal sealed class Traffic
         if (discarded != 0)
             Interlocked.Add(ref _eventDiscarded, discarded);
         _total?.DataEvents(pending, workers, rejected, discarded);
-    }
-
-    /// <summary>
-    /// 同步发送等待区及正式队列的存量
-    /// </summary>
-    /// <param name="delta">消息数增量</param>
-    internal void SendQueueLength(int delta)
-    {
-        Interlocked.Add(ref _sendQueueLength, delta);
-        _total?.SendQueueLength(delta);
     }
 
     /// <summary>

@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Linq;
 using System.Net;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using Communication.Sockets;
@@ -9,7 +10,7 @@ using Communication.Sockets;
 #region 负载选择与进程采样
 if (args.Length != 2 || !int.TryParse(args[1], out int size) || size < 1)
     throw new ArgumentException(
-        "frames|single|split|connect|recover|clients|ramp|writers|large|slow|soak <count or seconds>"
+        "frames|single|split|connect|recover|clients|ramp|writers|large|slow|budget|soak <count or seconds>"
     );
 var mode = args[0];
 var duration = mode == "soak";
@@ -35,6 +36,9 @@ try
     {
         switch (mode)
         {
+            case "budget":
+                await Budget();
+                break;
             case "split":
                 Split();
                 break;
@@ -137,6 +141,144 @@ async Task Until(Func<bool> ready)
         if (errors != 0 || timer.Elapsed.TotalSeconds > 15)
             throw new TimeoutException(mode);
         await Task.Delay(1);
+    }
+}
+#endregion
+
+#region 低预算并发广播
+async Task Budget()
+{
+    const int limit = 128;
+    using var server = new TcpSocketServer(
+        new TcpServerOptions(
+            new IPEndPoint(IPAddress.Loopback, 0),
+            new QueueOptions(8, QueueFullMode.Wait)
+        )
+        {
+            MaxTotalSendBytes = limit,
+        }
+    );
+    server.Diagnostic += Diagnose;
+    await server.StartAsync();
+    var peers = Enumerable
+        .Range(0, 8)
+        .Select(_ => new TcpClient(AddressFamily.InterNetwork))
+        .ToArray();
+    long sent = 0;
+    long rejected = 0;
+    void Inspect()
+    {
+        var s = server.Statistics;
+        Require(
+            s.SendQueueLength >= 0
+                && s.SendQueueBytes >= 0
+                && s.SendQueueBytes <= s.SendBufferBytes
+                && s.SendBufferBytes <= s.PeakSendBufferBytes
+                && s.PeakSendBufferBytes <= limit
+        );
+    }
+    using var stop = new CancellationTokenSource();
+    var monitor = Task.Run(async () =>
+    {
+        while (!stop.IsCancellationRequested)
+        {
+            Inspect();
+            await Task.Delay(1);
+        }
+    });
+    try
+    {
+        await Task.WhenAll(
+            peers.Select(p => p.ConnectAsync(IPAddress.Loopback, server.LocalEndPoint!.Port))
+        );
+        await Until(() => server.SessionCount == peers.Length);
+        var ids = peers
+            .Select(p =>
+                server
+                    .Sessions.Single(s => s.Info.RemoteEndPoint.Equals(p.Client.LocalEndPoint))
+                    .Info.Id
+            )
+            .ToArray();
+        while (verified < size)
+        {
+            int count = (int)Math.Min(32, size - verified);
+            var results = await Task.WhenAll(
+                Enumerable
+                    .Range(1, count)
+                    .Select(i =>
+                        Task.Run(async () =>
+                        {
+                            int length = i % 2 == 0 ? 8 : 64;
+                            var data = Enumerable.Repeat((byte)i, length).ToArray();
+                            var pending = server.BroadcastAsync(data);
+                            data[0] = 0;
+                            Inspect();
+                            var replies = await pending;
+                            Require(replies.Count == peers.Length);
+                            foreach (var r in replies.Values)
+                            {
+                                if (r.Status == SendStatus.Sent)
+                                {
+                                    Require(r.BytesSent == length);
+                                    Interlocked.Increment(ref sent);
+                                }
+                                else
+                                {
+                                    Require(r.Status == SendStatus.QueueFull && r.BytesSent == 0);
+                                    Interlocked.Increment(ref rejected);
+                                }
+                            }
+                            Inspect();
+                            return replies;
+                        })
+                    )
+            );
+            // 并发调用没有预设顺序，按目标核对每个成功编号恰好收到一份完整数据。
+            for (int j = 0; j < peers.Length; j++)
+            {
+                var expected = results.Select(r => r[ids[j]].BytesSent).ToArray();
+                var bytes = new byte[expected.Sum()];
+                for (int offset = 0; offset < bytes.Length; )
+                {
+                    int n = await peers[j]
+                        .GetStream()
+                        .ReadAsync(bytes, offset, bytes.Length - offset);
+                    Require(n > 0);
+                    offset += n;
+                }
+                for (int offset = 0; offset < bytes.Length; )
+                {
+                    int id = bytes[offset];
+                    Require(id > 0 && id <= count && expected[id - 1] > 0);
+                    int length = expected[id - 1];
+                    expected[id - 1] = 0;
+                    for (int k = 0; k < length; k++)
+                        Require(bytes[offset++] == id);
+                }
+                Require(expected.All(n => n == 0));
+            }
+            Require(server.Statistics.SendBufferBytes == 0);
+            Interlocked.Add(ref verified, count);
+        }
+        await server.StopAsync();
+        var stats = server.Statistics;
+        Require(
+            stats is { SendBufferBytes: 0, SendQueueBytes: 0, SendQueueLength: 0 }
+                && sent > 0
+                && sent + rejected == (long)size * peers.Length
+                && rejected == stats.RejectedSends
+                && stats.SendBudgetRejections <= rejected
+        );
+        Console.WriteLine(
+            $"sent={sent} rejected={rejected} budgetRejected={stats.SendBudgetRejections} peak={stats.PeakSendBufferBytes}"
+        );
+    }
+    finally
+    {
+        stop.Cancel();
+        foreach (var peer in peers)
+            peer.Dispose();
+        await monitor;
     }
 }
 #endregion

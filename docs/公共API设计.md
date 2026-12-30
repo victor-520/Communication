@@ -109,6 +109,8 @@ stateDiagram-v2
 - 发送参数使用 byte[]。TCP 要求非空且长度大于零，UDP 允许空数据报，目标端口须非零。调用方不得在调用期间修改输入。返回任务前完成必要复制，随后可复用原数组和地址。
 - 客户端 SendAsync 支持整个数组、offset 与 count 片段。SendAsync(string, Encoding?) 默认 UTF-8，SendHexAsync 支持空白分隔的成对十六进制数，均不追加终止符。参数错误直接抛出。使用 Enqueue 可分别等待 Admission 和 Completion。Admission 仅在入队后为 Queued，未入队时返回拒绝或中断原因。SendAsync 等待 Completion。
 - 单会话按入队顺序写入。默认队列最多 128 条且合计 16 MiB，另有一条写入中。单条超过 MaxQueuedBytes 直接拒绝。Reject 满载立即拒绝，Wait 按先后顺序候位，候位区另有相同的条数和字节上限，超限明确拒绝。两区加写入中的数据副本合计最多三倍字节上限。
+- `TcpServerOptions.MaxTotalSendBytes` 为服务端发送副本总字节上限，默认 0 关闭，启用时至少 2。若 MaxSessions 大于 1，每个会话最多占用向上取整的一半，否则可使用全部。两种模式下预算不足均立即返回 QueueFull、零字节，SendResult.Error 区分会话份额和全局不足。广播逐目标返回结果，允许部分成功。
+- `SocketStatistics.SendQueueBytes` 含正式队列和候位区，`SendBufferBytes` 还含复制预留和在途完整副本，`PeakSendBufferBytes` 为后者的历史峰值。服务端汇总所有会话，停止完成后当前值归零。峰值与 `SendBudgetRejections` 跨重启累计，预算拒绝也计入 RejectedSends。详见[计量边界](S05验证.md)。
 - SendTimeout 默认 5 秒，覆盖候位、排队和写入。TCP 客户端、服务端会话及 UDP 均通过结果表达取消、超时和写入错误。先获得终态的操作生效。TCP 中断在途写入将关闭原连接，后续连接不会重放旧请求。
 
 | 最终 Status | 业务含义 |

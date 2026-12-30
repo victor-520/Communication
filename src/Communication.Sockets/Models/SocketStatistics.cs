@@ -34,6 +34,26 @@ public sealed class SocketStatistics
     public long SendQueueLength { get; internal init; }
 
     /// <summary>
+    /// 正式队列和候位区的有效载荷字节数，不含在途写入
+    /// </summary>
+    public long SendQueueBytes { get; internal init; }
+
+    /// <summary>
+    /// 从复制前预留到最终释放的发送字节数，含在途写入，服务端汇总所有会话
+    /// </summary>
+    public long SendBufferBytes { get; internal init; }
+
+    /// <summary>
+    /// 当前统计对象生命周期内发送占用的最高字节数
+    /// </summary>
+    public long PeakSendBufferBytes { get; internal init; }
+
+    /// <summary>
+    /// 因共享预算或会话份额不足而拒绝的次数，包含在 RejectedSends 中
+    /// </summary>
+    public long SendBudgetRejections { get; internal init; }
+
+    /// <summary>
     /// 完整接收帧或数据报数量
     /// </summary>
     public long MessagesReceived { get; internal init; }

@@ -39,8 +39,21 @@ public sealed class SendOperation
     /// 创建未进入队列的结果
     /// </summary>
     /// <param name="status">拒绝原因</param>
+    /// <param name="detail">预算拒绝的具体原因</param>
     /// <returns>已完成的两阶段结果</returns>
-    internal static SendOperation Rejected(SendStatus status) =>
-        new(Task.FromResult(status), Task.FromResult(new SendResult(status, 0)));
+    internal static SendOperation Rejected(SendStatus status, string? detail = null) =>
+        new(
+            Task.FromResult(status),
+            Task.FromResult(
+                new SendResult(
+                    status,
+                    0,
+                    status,
+                    detail == null
+                        ? null
+                        : new CommunicationException(CommunicationError.Send, detail)
+                )
+            )
+        );
     #endregion
 }

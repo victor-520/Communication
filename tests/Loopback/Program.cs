@@ -89,6 +89,9 @@ internal static class Program
         }
         Console.WriteLine("Queue");
         await CheckQueueAsync();
+        Console.WriteLine("S05 send budget");
+        await CheckBudgetAsync();
+        await CheckServerBudgetAsync();
         Console.WriteLine("Connect");
         await CheckConnectAsync();
         Console.WriteLine("Localhost");
@@ -267,7 +270,10 @@ internal static class Program
             );
             queue.Close();
             await queue.RunAsync();
-            Check(traffic.Snapshot.SendQueueLength == 0, "send drained");
+            Check(
+                traffic.Snapshot is { SendQueueLength: 0, SendQueueBytes: 0, SendBufferBytes: 0 },
+                "send drained"
+            );
             Check(
                 (await a.Completion).Status == SendStatus.Unavailable
                     && (await b.Completion).Status == SendStatus.Unavailable,
@@ -329,10 +335,280 @@ internal static class Program
                 $"no replay {reason} {queued.Status}"
             );
             await client.StopAsync();
+            Check(
+                client.Statistics
+                    is {
+                        SendQueueBytes: 0,
+                        SendBufferBytes: 0,
+                        PeakSendBufferBytes: 12 * 1024 * 1024 + 1
+                    },
+                "interrupted bytes"
+            );
         }
     }
     #endregion
 
+
+    #region 发送预算
+    /// <summary>
+    /// 暂停消费以固定候位顺序，验证复制异常、取消、期限和写入故障的回收
+    /// </summary>
+    /// <returns>全部队列退出的任务</returns>
+    private static async Task CheckBudgetAsync()
+    {
+        var ep = new IPEndPoint(IPAddress.Loopback, 0);
+        Check(new TcpServerOptions(ep).MaxTotalSendBytes == 0, "budget disabled");
+        foreach (long invalid in new[] { long.MinValue, -1L, 1L })
+        {
+            try
+            {
+                _ = new TcpServerOptions(ep) { MaxTotalSendBytes = invalid };
+                throw new Exception("invalid budget");
+            }
+            catch (ArgumentOutOfRangeException) { }
+        }
+        var large = new TcpServerOptions(
+            ep,
+            new QueueOptions(int.MaxValue, maxQueuedBytes: int.MaxValue)
+        )
+        {
+            MaxTotalSendBytes = long.MaxValue,
+        };
+        var root = new Traffic(limit: large.MaxTotalSendBytes, multiple: true);
+        var child = new Traffic(root);
+        Check(
+            child.Reserve(int.MaxValue) == null
+                && child.Reserve(int.MaxValue) == null
+                && root.Snapshot.SendBufferBytes == 2L * int.MaxValue,
+            "wide counters"
+        );
+        child.Release(int.MaxValue);
+        child.Release(int.MaxValue);
+        Check(root.Snapshot.SendBufferBytes == 0, "wide release");
+
+        using var socket = new Socket(
+            AddressFamily.InterNetwork,
+            SocketType.Stream,
+            ProtocolType.Tcp
+        );
+        var traffic = new Traffic(limit: 9);
+        var queue = new SendQueue(
+            socket,
+            new QueueOptions(3, QueueFullMode.Wait, maxQueuedBytes: 5),
+            traffic.Sent,
+            traffic: traffic
+        );
+        var data = new byte[5];
+        try
+        {
+            queue.Submit(data, 1, 5, default);
+            throw new Exception("copy failure");
+        }
+        catch (ArgumentException) { }
+        Check(traffic.Snapshot.SendBufferBytes == 0, "copy rollback");
+        using var cancel = new CancellationTokenSource();
+        var first = queue.Submit(data, 0, 4, cancel.Token);
+        var big = queue.Submit(data, 0, 3, default);
+        var small = queue.Submit(data, 0, 1, default);
+        Check(!small.Admission.IsCompleted && !big.Admission.IsCompleted, "no bypass");
+        Check(traffic.Snapshot is { SendQueueBytes: 8, SendBufferBytes: 8 }, "waiting charged");
+        cancel.Cancel();
+        Check(
+            (await first.Completion).Status == SendStatus.Canceled
+                && await big.Admission == SendStatus.Queued
+                && await small.Admission == SendStatus.Queued
+                && traffic.Snapshot.SendBufferBytes == 4,
+            "promotion charged once"
+        );
+        queue.Close();
+        await queue.RunAsync();
+        Check(traffic.Snapshot.SendBufferBytes == 0, "promotion drained");
+
+        foreach (var mode in new[] { QueueFullMode.Wait, QueueFullMode.Reject })
+        {
+            var tight = new Traffic(limit: 2, multiple: true);
+            var queues = Enumerable
+                .Range(0, 3)
+                .Select(_ => new SendQueue(
+                    new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp),
+                    new QueueOptions(fullMode: mode),
+                    _ => { },
+                    traffic: new Traffic(tight)
+                ))
+                .ToArray();
+            var held = queues.Select(q => q.Submit(data, 0, 1, default)).ToArray();
+            Check(
+                held[2].Completion.IsCompleted
+                    && (await held[2].Completion).Status == SendStatus.QueueFull
+                    && tight.Snapshot is { SendBufferBytes: 2, SendBudgetRejections: 1 },
+                "no global waiting"
+            );
+            foreach (var q in queues)
+            {
+                q.Close();
+                await q.RunAsync();
+            }
+            Check(tight.Snapshot.SendBufferBytes == 0, "tight budget drained");
+            var total = new Traffic(limit: 32 * 128);
+            await Task.WhenAll(
+                Enumerable
+                    .Range(0, 32)
+                    .Select(async i =>
+                    {
+                        using var peer = new Socket(
+                            AddressFamily.InterNetwork,
+                            SocketType.Stream,
+                            ProtocolType.Tcp
+                        );
+                        var local = new Traffic(total);
+                        var sends = new SendQueue(
+                            peer,
+                            new QueueOptions(128, mode, TimeSpan.FromMilliseconds(500)),
+                            local.Sent,
+                            traffic: local
+                        );
+                        using var stop = new CancellationTokenSource();
+                        var batch = Enumerable
+                            .Range(0, 128)
+                            .Select(_ => sends.Submit(data, 0, 1, stop.Token).Completion)
+                            .ToArray();
+                        Check(local.Snapshot.SendQueueLength == batch.Length, "batch admitted");
+                        if (i == 0)
+                            stop.Cancel();
+                        if (i >= 2)
+                        {
+                            try
+                            {
+                                await sends.RunAsync();
+                                throw new Exception("unconnected write");
+                            }
+                            catch (CommunicationException) { }
+                        }
+                        var results = await Task.WhenAll(batch);
+                        if (i < 2)
+                        {
+                            Check(
+                                results.All(r =>
+                                    r.Status == (i == 0 ? SendStatus.Canceled : SendStatus.TimedOut)
+                                ),
+                                "batch interrupted"
+                            );
+                            sends.Close();
+                            await sends.RunAsync();
+                        }
+                        else
+                            Check(
+                                results[0].Status is SendStatus.Unknown or SendStatus.Failed,
+                                "write failed"
+                            );
+                        Check(
+                            local.Snapshot is { SendBufferBytes: 0, SendQueueBytes: 0 },
+                            "batch released"
+                        );
+                    })
+            );
+            Check(
+                total.Snapshot.SendBufferBytes == 0
+                    && total.Snapshot.PeakSendBufferBytes <= 32 * 128,
+                "batch total"
+            );
+        }
+    }
+
+    /// <summary>
+    /// 两个停读端占满全局额度，断开后验证第三个连接可复用额度
+    /// </summary>
+    /// <returns>停止、重启及释放验证任务</returns>
+    private static async Task CheckServerBudgetAsync()
+    {
+        const int block = 12 * 1024 * 1024;
+        using var server = new TcpSocketServer(
+            new TcpServerOptions(
+                new IPEndPoint(IPAddress.Loopback, 0),
+                new QueueOptions(
+                    fullMode: QueueFullMode.Wait,
+                    sendTimeout: TimeSpan.FromSeconds(15)
+                )
+            )
+            {
+                MaxTotalSendBytes = 2L * block,
+            }
+        );
+        var payload = new byte[block];
+        for (int cycle = 0; cycle < 2; cycle++)
+        {
+            await server.StartAsync();
+            Check(server.Statistics.SendBufferBytes == 0, "fresh start");
+            using var a = new TcpClient { ReceiveBufferSize = 1024 };
+            using var b = new TcpClient { ReceiveBufferSize = 1024 };
+            using var c = new TcpClient();
+            await a.ConnectAsync(IPAddress.Loopback, server.LocalEndPoint!.Port);
+            await b.ConnectAsync(IPAddress.Loopback, server.LocalEndPoint.Port);
+            await UntilAsync(() => server.SessionCount == 2, "budget peers");
+            var broadcast = server.BroadcastAsync(payload);
+            await UntilAsync(
+                () => server.Sessions.All(s => s.Statistics.BytesSent > 0),
+                "two active writes"
+            );
+            Check(
+                server.Statistics
+                    is {
+                        SendQueueBytes: 0,
+                        SendBufferBytes: 2L * block,
+                        PeakSendBufferBytes: 2L * block
+                    },
+                "broadcast copies"
+            );
+            var slow = server.Sessions.First();
+            var share = await slow.SendAsync(new byte[1]);
+            Check(
+                share.Status == SendStatus.QueueFull
+                    && share.Error?.Message.Contains("会话") == true,
+                "slow share"
+            );
+            await c.ConnectAsync(IPAddress.Loopback, server.LocalEndPoint.Port);
+            await UntilAsync(() => server.SessionCount == 3, "third peer");
+            var third = server.Sessions.Single(s => s.Statistics.BytesSent == 0);
+            var denied = await server.SendAsync(third.Info.Id, new byte[1]);
+            Check(
+                denied.Status == SendStatus.QueueFull
+                    && denied.BytesSent == 0
+                    && denied.Error?.Message.Contains("全局") == true,
+                "global denied"
+            );
+            try
+            {
+                await ((TcpSession)third).RequestAsync(
+                    new byte[] { 1 },
+                    _ => true,
+                    TimeSpan.FromSeconds(2)
+                );
+                throw new Exception("request should fail admission");
+            }
+            catch (CommunicationException ex)
+                when (ex.Error == CommunicationError.Send && ex.Message.Contains("全局")) { }
+            await server.DisconnectAsync(slow.Info.Id);
+            Check(server.Statistics.SendBufferBytes == block, "disconnect frees share");
+            Check(
+                (await third.SendAsync(new byte[] { 42 })).Status == SendStatus.Sent
+                    && (await ReadAsync(c.GetStream(), 1))[0] == 42,
+                "reused share"
+            );
+            if (cycle == 1)
+                server.Dispose();
+            await server.StopAsync();
+            Check(
+                (await broadcast).Values.All(r => r.Status == SendStatus.Unknown),
+                "broadcast interruption"
+            );
+            Check(
+                server.Statistics is { SendQueueBytes: 0, SendBufferBytes: 0, SendQueueLength: 0 }
+                    && server.Statistics.SendBudgetRejections == 3 * (cycle + 1),
+                "server drained"
+            );
+        }
+    }
+    #endregion
 
     #region 连接竞争
     /// <summary>

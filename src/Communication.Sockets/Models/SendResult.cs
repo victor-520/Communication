@@ -24,7 +24,7 @@ public sealed class SendResult
     public SendStatus Reason { get; }
 
     /// <summary>
-    /// 写入失败的原始异常，无异常时为空
+    /// 写入失败的原始异常或发送预算拒绝的具体原因，无异常时为空
     /// </summary>
     public Exception? Error { get; }
     #endregion

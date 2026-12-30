@@ -45,7 +45,12 @@ public sealed class TcpSocketServer : ITcpServer
     /// <summary>
     /// 跨启动周期保留的流量计数
     /// </summary>
-    private readonly Traffic _traffic = new();
+    private readonly Traffic _traffic;
+
+    /// <summary>
+    /// 启用预算时轮换广播首个尝试准入的目标
+    /// </summary>
+    private int _broadcastStart;
 
     /// <summary>
     /// 以连接身份登记可定向操作的会话
@@ -118,6 +123,7 @@ public sealed class TcpSocketServer : ITcpServer
         _options = options ?? throw new ArgumentNullException(nameof(options));
         if (options.Messages == null)
             throw new ArgumentException("缺少消息策略。", nameof(options));
+        _traffic = new Traffic(limit: options.MaxTotalSendBytes, multiple: options.MaxSessions > 1);
         _binding = new BoundEndpoint(
             args => Callbacks.Raise(this, StateChanged, args, Failure),
             Failure,
@@ -183,7 +189,7 @@ public sealed class TcpSocketServer : ITcpServer
     }
 
     /// <summary>
-    /// 同时提交到当前所有会话的独立队列
+    /// 逐个提交到当前会话的独立队列，启用预算时轮换起点，部分目标可能因容量不足返回 QueueFull
     /// </summary>
     /// <param name="data">非空字节序列</param>
     /// <param name="cancellationToken">所有本次发送的取消令牌</param>
@@ -195,14 +201,26 @@ public sealed class TcpSocketServer : ITcpServer
     {
         Guard.Stream(data, 0, data?.Length ?? 0);
         ITcpSession[] targets;
+        int start = 0;
         lock (_binding.Gate)
         {
             _binding.Current();
             targets = _sessions.Values.ToArray();
+            if (_options.MaxTotalSendBytes != 0 && targets.Length > 1)
+            {
+                start = _broadcastStart % targets.Length;
+                _broadcastStart = start + 1;
+            }
         }
-        return CollectAsync(
-            targets.ToDictionary(s => s.Info.Id, s => s.SendAsync(data!, cancellationToken))
-        );
+        var pending = new Dictionary<Guid, Task<SendResult>>(targets.Length);
+        for (int i = 0; i < targets.Length; i++)
+        {
+            var target = targets[start];
+            pending.Add(target.Info.Id, target.SendAsync(data!, cancellationToken));
+            if (++start == targets.Length)
+                start = 0;
+        }
+        return CollectAsync(pending);
     }
 
     /// <summary>

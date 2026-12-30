@@ -294,6 +294,11 @@ internal sealed class MessageRouter
                 if (sent.Status == SendStatus.Unknown && sent.Reason != SendStatus.Canceled)
                     throw new CommunicationException(CommunicationError.Send, "请求写入结果未知。");
                 token.ThrowIfCancellationRequested();
+                if (
+                    sent.Error is CommunicationException budget
+                    && sent.Status == SendStatus.QueueFull
+                )
+                    throw budget;
                 throw new CommunicationException(CommunicationError.Send, "请求未完整提交。");
             }
             try
