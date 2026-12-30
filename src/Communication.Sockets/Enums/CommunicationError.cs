@@ -54,4 +54,9 @@ public enum CommunicationError
     /// 从收到首批字节起未在总期限内收齐整帧
     /// </summary>
     FrameAssemblyTimeout = 9,
+
+    /// <summary>
+    /// 数据事件队列满载或后台分发资源不足
+    /// </summary>
+    DataEventCapacity = 10,
 }

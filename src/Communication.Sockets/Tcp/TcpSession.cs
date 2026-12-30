@@ -192,6 +192,9 @@ public sealed class TcpSession : ITcpSession, IDisposable
             Action<CommunicationException> sessionFailure = Report;
             Action<CommunicationException> serverFailure = e =>
                 owner.Report(new DiagnosticEventArgs(e, Info.Id));
+            var events = _router.Events;
+            if (events != null)
+                _router.HasDataSubscribers = () => DataReceived != null || owner.HasDataSubscribers;
             await TcpChannel
                 .RunAsync(
                     _socket,
@@ -205,8 +208,8 @@ public sealed class TcpSession : ITcpSession, IDisposable
                     },
                     args =>
                     {
-                        Callbacks.Raise(this, DataReceived, args, sessionFailure);
-                        owner.Received(args, serverFailure);
+                        Callbacks.Raise(this, DataReceived, args, sessionFailure, events);
+                        owner.Received(args, serverFailure, events);
                     },
                     _router,
                     _options.DecoderFactory,

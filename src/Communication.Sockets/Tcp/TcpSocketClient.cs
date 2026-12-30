@@ -403,6 +403,9 @@ public sealed class TcpSocketClient : ITcpClient
                         throw new TimeoutException("TCP 连接超时。", ex);
                     }
                 }
+                if (router.Events != null)
+                    router.HasDataSubscribers = () => DataReceived != null;
+                Action<CommunicationException> report = error => Report(error, info.Id);
                 await TcpChannel
                     .RunAsync(
                         socket,
@@ -410,12 +413,12 @@ public sealed class TcpSocketClient : ITcpClient
                         info,
                         _traffic,
                         () => connected,
-                        args => Notify(DataReceived, args, info.Id),
+                        args => Callbacks.Raise(this, DataReceived, args, report, router.Events),
                         router,
                         _options.DecoderFactory,
                         _options.MaxBufferedBytes,
                         _options.Messages,
-                        failure => Report(failure, info.Id),
+                        report,
                         generation.Token
                     )
                     .ConfigureAwait(false);

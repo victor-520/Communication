@@ -8,6 +8,11 @@ namespace Communication.Sockets;
 public sealed class MessageOptions
 {
     #region Prop
+    /// <summary>
+    /// TCP 数据事件的独立队列，默认空值保持同步通知
+    /// </summary>
+    public DataEventOptions? DataEvents { get; init; }
+
     private readonly TimeSpan? _frameIdleTimeout;
 
     /// <summary>

@@ -59,6 +59,11 @@ public sealed class TcpSocketServer : ITcpServer
 
 
     #region Prop
+    /// <summary>
+    /// 是否有服务端订阅者需要会话数据
+    /// </summary>
+    internal bool HasDataSubscribers => DataReceived != null;
+
     /// <inheritdoc />
     public ConnectionState State => _binding.State;
 
@@ -395,8 +400,12 @@ public sealed class TcpSocketServer : ITcpServer
     /// </summary>
     /// <param name="args">独立数据快照</param>
     /// <param name="failure">当前会话复用的服务端诊断回调</param>
-    internal void Received(DataReceivedEventArgs args, Action<CommunicationException> failure) =>
-        Callbacks.Raise(this, DataReceived, args, failure);
+    /// <param name="events">原会话的异步通知队列</param>
+    internal void Received(
+        DataReceivedEventArgs args,
+        Action<CommunicationException> failure,
+        DataEventDispatcher? events
+    ) => Callbacks.Raise(this, DataReceived, args, failure, events);
 
     /// <summary>
     /// 携带连接身份通知故障

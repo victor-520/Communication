@@ -10,6 +10,26 @@ internal sealed class Traffic
 {
     #region Field
     /// <summary>
+    /// 事件容量拒绝数
+    /// </summary>
+    private long _eventRejected;
+
+    /// <summary>
+    /// 关闭时清除的通知数
+    /// </summary>
+    private long _eventDiscarded;
+
+    /// <summary>
+    /// 待分发帧数
+    /// </summary>
+    private long _eventPending;
+
+    /// <summary>
+    /// 尚未退出的分发线程数
+    /// </summary>
+    private long _eventWorkers;
+
+    /// <summary>
     /// 候位和排队中尚未开始写入的消息数
     /// </summary>
     private long _sendQueueLength;
@@ -96,6 +116,10 @@ internal sealed class Traffic
             Interlocked.Read(ref _rejected)
         )
         {
+            RejectedDataEvents = Interlocked.Read(ref _eventRejected),
+            DiscardedDataEvents = Interlocked.Read(ref _eventDiscarded),
+            PendingDataEvents = Interlocked.Read(ref _eventPending),
+            DataEventWorkers = Interlocked.Read(ref _eventWorkers),
             SendQueueLength = Interlocked.Read(ref _sendQueueLength),
             MessagesReceived = Interlocked.Read(ref _messagesReceived),
             SendFailures = Interlocked.Read(ref _sendFailures),
@@ -117,6 +141,26 @@ internal sealed class Traffic
     #endregion
 
     #region 流量累计
+    /// <summary>
+    /// 同步累计会话和服务端的数据通知统计
+    /// </summary>
+    /// <param name="pending">排队数量变化</param>
+    /// <param name="workers">分发线程数量变化</param>
+    /// <param name="rejected">新增拒绝数</param>
+    /// <param name="discarded">新增关闭清除数</param>
+    internal void DataEvents(int pending = 0, int workers = 0, int rejected = 0, int discarded = 0)
+    {
+        if (pending != 0)
+            Interlocked.Add(ref _eventPending, pending);
+        if (workers != 0)
+            Interlocked.Add(ref _eventWorkers, workers);
+        if (rejected != 0)
+            Interlocked.Add(ref _eventRejected, rejected);
+        if (discarded != 0)
+            Interlocked.Add(ref _eventDiscarded, discarded);
+        _total?.DataEvents(pending, workers, rejected, discarded);
+    }
+
     /// <summary>
     /// 同步发送等待区及正式队列的存量
     /// </summary>

@@ -15,12 +15,14 @@ internal static class Callbacks
     /// <param name="handlers">订阅者快照</param>
     /// <param name="args">本次通知</param>
     /// <param name="report">普通事件的异常报告入口，诊断事件省略</param>
+    /// <param name="events">异步数据通知所属队列，关闭后跳过尚未进入的订阅者</param>
     /// <typeparam name="T">事件参数类型</typeparam>
     internal static void Raise<T>(
         object sender,
         EventHandler<T>? handlers,
         T args,
-        Action<CommunicationException>? report = null
+        Action<CommunicationException>? report = null,
+        DataEventDispatcher? events = null
     )
         where T : EventArgs
     {
@@ -28,6 +30,8 @@ internal static class Callbacks
             return;
         foreach (EventHandler<T> handler in handlers.GetInvocationList())
         {
+            if (events?.Closed == true)
+                return;
             try
             {
                 handler(sender, args);

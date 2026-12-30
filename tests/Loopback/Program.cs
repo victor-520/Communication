@@ -56,6 +56,11 @@ internal static class Program
         try
         {
             await CheckFrameReconnectAsync(local);
+            Console.WriteLine("S02 bounded events");
+            await CheckEventRoutingAsync(local);
+            await CheckEventLimitsAsync(local);
+            await CheckEventReconnectAsync(local);
+            await CheckServerEventsAsync();
             Console.WriteLine("P4 requests");
             await CheckRequestsAsync(local);
             Console.WriteLine("P4 reconnect");
@@ -1619,6 +1624,341 @@ internal static class Program
             "fresh generation"
         );
         await client.DisconnectAsync();
+    }
+    #endregion
+
+    #region 有界数据事件
+    /// <summary>
+    /// 首个通知阻塞期间完成应答和多轮心跳，并核对两种投递共享帧快照
+    /// </summary>
+    /// <param name="listener">本机对端</param>
+    /// <returns>分流与订阅隔离验收任务</returns>
+    private static async Task CheckEventRoutingAsync(TcpListener listener)
+    {
+        using var client = new TcpSocketClient(
+            new TcpClientOptions(
+                (IPEndPoint)listener.LocalEndpoint,
+                decoderFactory: () => new FixedLengthFrameDecoder(1)
+            )
+            {
+                Messages = new MessageOptions(receiveCapacity: 8)
+                {
+                    DataEvents = new DataEventOptions(8, 8),
+                    PublishResponses = true,
+                },
+                Heartbeat = new HeartbeatOptions(
+                    new byte[] { 100 },
+                    e => e.Data[0] == 101,
+                    TimeSpan.FromMilliseconds(250),
+                    TimeSpan.FromMilliseconds(600)
+                ),
+            }
+        );
+        using var release = new ManualResetEventSlim();
+        var elapsed = new System.Diagnostics.Stopwatch();
+        var seen = new System.Collections.Concurrent.ConcurrentQueue<DataReceivedEventArgs>();
+        int faults = 0;
+        client.Diagnostic += (_, _) => throw new Exception();
+        client.Diagnostic += (_, e) =>
+        {
+            if (e.Error.Error == CommunicationError.Callback)
+                Interlocked.Increment(ref faults);
+        };
+        client.DataReceived += (_, _) => throw new Exception();
+        client.DataReceived += (_, e) =>
+        {
+            if (e.Data[0] == 1)
+            {
+                elapsed.Start();
+                client.SendAsync(new byte[] { 9 }).GetAwaiter().GetResult();
+                release.Wait(5000);
+            }
+            seen.Enqueue(e);
+        };
+        await client.ConnectAsync();
+        using var peer = await listener.AcceptTcpClientAsync();
+        var stream = peer.GetStream();
+        try
+        {
+            await stream.WriteAsync(new byte[] { 1 }, 0, 1);
+            Check((await ReadAsync(stream, 1))[0] == 9, "send in handler");
+            var request = client.RequestAsync(
+                new byte[] { 7 },
+                e => e.Data[0] == 3,
+                TimeSpan.FromSeconds(2)
+            );
+            Check((await ReadAsync(stream, 1))[0] == 7, "request wire");
+            await stream.WriteAsync(new byte[] { 2, 3, 4 }, 0, 3);
+            var response = await request;
+            for (int i = 0; i < 6; i++)
+            {
+                Check((await ReadAsync(stream, 1))[0] == 100, "probe during callback");
+                await stream.WriteAsync(new byte[] { 101 }, 0, 1);
+            }
+            await UntilAsync(() => client.Statistics.MessagesReceived == 10, "all probes");
+            Check(
+                elapsed.ElapsedMilliseconds >= 1000
+                    && seen.IsEmpty
+                    && client.Statistics.PendingDataEvents == 3
+                    && client.Inbox!.Count == 4,
+                "independent inbox"
+            );
+            release.Set();
+            await UntilAsync(() => seen.Count == 4, "ordered events");
+            int index = 0;
+            foreach (var item in seen)
+            {
+                Check(
+                    item.Data[0] == ++index
+                        && client.Inbox!.TryRead(out var queued)
+                        && ReferenceEquals(item, queued),
+                    "single snapshot"
+                );
+                if (index == 3)
+                    Check(ReferenceEquals(item, response), "shared response");
+            }
+            Check(faults == 4, "subscriber isolation");
+        }
+        finally
+        {
+            release.Set();
+            await client.StopAsync();
+        }
+        await UntilAsync(() => client.Statistics.DataEventWorkers == 0, "routing worker exit");
+    }
+
+    /// <summary>
+    /// 分别触发条数拒绝和字节超限断开，确认清理计数
+    /// </summary>
+    /// <param name="listener">本机对端</param>
+    /// <returns>双上限验收任务</returns>
+    private static async Task CheckEventLimitsAsync(TcpListener listener)
+    {
+        using (
+            var inboxOnly = new TcpSocketClient(
+                new TcpClientOptions(
+                    (IPEndPoint)listener.LocalEndpoint,
+                    decoderFactory: () => new FixedLengthFrameDecoder(2)
+                )
+                {
+                    Messages = new MessageOptions(receiveCapacity: 1)
+                    {
+                        DataEvents = new DataEventOptions(1, 1),
+                    },
+                }
+            )
+        )
+        {
+            await inboxOnly.ConnectAsync();
+            using var sender = await listener.AcceptTcpClientAsync();
+            await sender.GetStream().WriteAsync(new byte[] { 1, 2 }, 0, 2);
+            await UntilAsync(() => inboxOnly.Inbox?.Count == 1, "inbox only");
+            await inboxOnly.StopAsync();
+            Check(inboxOnly.Statistics.RejectedDataEvents == 0, "skip absent listeners");
+        }
+        foreach (bool reject in new[] { true, false })
+        {
+            using var client = new TcpSocketClient(
+                new TcpClientOptions(
+                    (IPEndPoint)listener.LocalEndpoint,
+                    decoderFactory: () => new FixedLengthFrameDecoder(2)
+                )
+                {
+                    Messages = new MessageOptions()
+                    {
+                        DataEvents = new DataEventOptions(reject ? 1 : 8, reject ? 20 : 3)
+                        {
+                            RejectNewest = reject,
+                        },
+                    },
+                }
+            );
+            using var release = new ManualResetEventSlim();
+            int count = 0,
+                faults = 0;
+            client.DataReceived += (_, e) =>
+            {
+                if (Interlocked.Increment(ref count) == 1)
+                    release.Wait(5000);
+                else if (e.Data[0] != 2)
+                    Interlocked.Increment(ref faults);
+            };
+            client.Diagnostic += (_, e) =>
+            {
+                if (e.Error.Error == CommunicationError.DataEventCapacity)
+                    Interlocked.Increment(ref faults);
+            };
+            await client.ConnectAsync();
+            using var peer = await listener.AcceptTcpClientAsync();
+            try
+            {
+                await peer.GetStream().WriteAsync(new byte[] { 1, 1 }, 0, 2);
+                await UntilAsync(() => Volatile.Read(ref count) == 1, "blocked worker");
+                await peer.GetStream().WriteAsync(new byte[] { 2, 2, 3, 3 }, 0, 4);
+                await UntilAsync(() => client.Statistics.RejectedDataEvents == 1, "overflow");
+                if (reject)
+                {
+                    Check(
+                        client.State == ConnectionState.Connected
+                            && client.Statistics.PendingDataEvents == 1,
+                        "reject newest"
+                    );
+                    release.Set();
+                    await UntilAsync(() => Volatile.Read(ref count) == 2, "kept first");
+                }
+                else
+                {
+                    await UntilAsync(() => Volatile.Read(ref faults) == 1, "overflow diagnostic");
+                    Check(
+                        client.State == ConnectionState.Faulted
+                            && client.Statistics.DiscardedDataEvents == 1,
+                        "overflow close"
+                    );
+                }
+            }
+            finally
+            {
+                release.Set();
+                await client.StopAsync();
+            }
+            await UntilAsync(() => client.Statistics.DataEventWorkers == 0, "limit worker exit");
+            Check(count == (reject ? 2 : 1) && faults == (reject ? 0 : 1), "overflow delivery");
+        }
+    }
+
+    /// <summary>
+    /// 验证重连撤销积压和后续订阅者，并在新回调中反复断开和释放
+    /// </summary>
+    /// <param name="listener">本机对端</param>
+    /// <returns>代次隔离验收任务</returns>
+    private static async Task CheckEventReconnectAsync(TcpListener listener)
+    {
+        using var client = new TcpSocketClient(
+            new TcpClientOptions(
+                (IPEndPoint)listener.LocalEndpoint,
+                decoderFactory: () => new FixedLengthFrameDecoder(1)
+            )
+            {
+                Messages = new MessageOptions() { DataEvents = new DataEventOptions(8, 8) },
+            }
+        );
+        using var release = new ManualResetEventSlim();
+        int entered = 0,
+            completed = 0,
+            stale = 0;
+        client.DataReceived += (_, e) =>
+        {
+            if (e.Data[0] == 1)
+            {
+                Interlocked.Increment(ref entered);
+                release.Wait(5000);
+                return;
+            }
+            if (e.SessionId != client.CurrentSession?.Id)
+                Interlocked.Increment(ref stale);
+            if (e.Data[0] == 3)
+                client.Dispose();
+            else
+                client.DisconnectAsync().GetAwaiter().GetResult();
+            Interlocked.Increment(ref completed);
+        };
+        client.DataReceived += (_, _) => Interlocked.Increment(ref stale);
+        await client.ConnectAsync();
+        using var old = await listener.AcceptTcpClientAsync();
+        try
+        {
+            await old.GetStream().WriteAsync(new byte[] { 1, 1, 1 }, 0, 3);
+            await UntilAsync(
+                () => Volatile.Read(ref entered) == 1 && client.Statistics.PendingDataEvents == 2,
+                "old backlog"
+            );
+            await client.ReconnectAsync();
+            for (int i = 1; i <= 64; i++)
+            {
+                if (i > 1)
+                    await client.ConnectAsync();
+                using var peer = await listener.AcceptTcpClientAsync();
+                await peer.GetStream().WriteAsync(new byte[] { (byte)(i == 64 ? 3 : 2) }, 0, 1);
+                await UntilAsync(() => Volatile.Read(ref completed) == i, "callback disconnect");
+                if (i == 1)
+                    release.Set();
+            }
+        }
+        finally
+        {
+            release.Set();
+            await client.StopAsync();
+        }
+        await UntilAsync(() => client.Statistics.DataEventWorkers == 0, "reconnect workers exit");
+        Check(
+            stale == 0
+                && entered == 1
+                && client.Statistics.DiscardedDataEvents == 2
+                && client.State == ConnectionState.Disposed,
+            "generation isolation"
+        );
+    }
+
+    /// <summary>
+    /// 验证会话先于服务端通知，慢连接不影响另一连接在回调中停止服务
+    /// </summary>
+    /// <returns>服务端隔离验收任务</returns>
+    private static async Task CheckServerEventsAsync()
+    {
+        using var server = new TcpSocketServer(
+            new TcpServerOptions(
+                new IPEndPoint(IPAddress.Loopback, 0),
+                decoderFactory: () => new FixedLengthFrameDecoder(1)
+            )
+            {
+                Messages = new MessageOptions() { DataEvents = new DataEventOptions(4, 4) },
+            }
+        );
+        using var release = new ManualResetEventSlim();
+        int blocked = 0,
+            fast = 0,
+            stopped = 0;
+        server.SessionOpened += (_, e) =>
+            e.Session.DataReceived += (_, data) =>
+            {
+                if (data.Data[0] == 1)
+                {
+                    Interlocked.Increment(ref blocked);
+                    release.Wait(5000);
+                }
+                else
+                    Interlocked.Increment(ref fast);
+            };
+        server.DataReceived += (_, data) =>
+        {
+            if (data.Data[0] == 2 && Volatile.Read(ref fast) == 1)
+            {
+                server.StopAsync().GetAwaiter().GetResult();
+                Interlocked.Increment(ref stopped);
+            }
+        };
+        await server.StartAsync();
+        using var slow = new TcpClient();
+        using var other = new TcpClient();
+        try
+        {
+            await slow.ConnectAsync(IPAddress.Loopback, server.LocalEndPoint!.Port);
+            await slow.GetStream().WriteAsync(new byte[] { 1 }, 0, 1);
+            await UntilAsync(() => Volatile.Read(ref blocked) == 1, "slow session");
+            await other.ConnectAsync(IPAddress.Loopback, server.LocalEndPoint!.Port);
+            await other.GetStream().WriteAsync(new byte[] { 2 }, 0, 1);
+            await UntilAsync(() => Volatile.Read(ref stopped) == 1, "server reentry");
+            Check(
+                server.SessionCount == 0 && server.Statistics.DataEventWorkers >= 1,
+                "independent stop"
+            );
+        }
+        finally
+        {
+            release.Set();
+            await server.StopAsync();
+        }
+        await UntilAsync(() => server.Statistics.DataEventWorkers == 0, "server workers exit");
     }
     #endregion
 

@@ -189,7 +189,15 @@ KeepAlive 只配置 TCP 系统保活。应用层心跳默认关闭，显式配�
 
 状态、统计和会话集合允许并发读取。快照只反映读取时刻，服务端统计累计所有会话，含已关闭会话。SocketStatistics 按实际套接字字节计数，RejectedSends 只统计满载拒绝。端点重启不清零，不共享全局计数。
 
-StateChanged 在状态提交后触发。SessionOpened 在首次会话读取前触发，SessionClosed 在移除后触发一次。通知在后台执行，不捕获调用方上下文，不持有内部状态锁。同一连接内数据通知有序，不同连接可并发。订阅者应快速返回，禁止在回调中同步等待停止或其他依赖本回调返回的任务。
+StateChanged 在状态提交后触发。SessionOpened 在首次会话读取前触发，SessionClosed 在移除后触发一次。通知在后台执行，不捕获调用方上下文，不持有内部状态锁。同一连接内数据通知有序，不同连接可并发。同步通知中请勿阻塞等待依赖本回调退出的操作，包括停止。可选的 TCP 后台数据通知允许在回调内发送、断开、停止和释放。
+
+### TCP 有界数据事件
+
+客户端或服务端可在 Messages 中设置 `new MessageOptions { DataEvents = new DataEventOptions(capacity: 128, maxBytes: 4194304) }`。省略 DataEvents 时保持同步。两项正数上限按连接单独计算，仅统计等待中的帧，另有最多一帧正在分发。无订阅者时跳过入队。分发时读取当时的订阅者，订阅变更可能影响等待中的消息。
+
+- 任一上限不足（含单帧过大）时默认报告 DataEventCapacity 并断开当前连接。仅可容忍通知缺失的场景才设置 `RejectNewest = true`，此时拒绝新通知并累计 RejectedDataEvents，保留已排队顺序。不会挤出更早的业务事件。
+- PendingDataEvents 反映积压，DiscardedDataEvents 记录关闭时清除的待通知帧。DataEventWorkers 包括旧连接尚未返回的线程。每个首次入队的连接占用一个后台线程，同一库实例共享 256 个名额。名额用尽或线程启动失败始终拒绝并断开，按容量故障报告。
+- 重连、主动断开、远端关闭、停止及释放都撤销排队项。已进入的回调可晚于关闭通知结束，返回前仍占用名额。跨代操作应核对 SessionId，客户端发送针对当前连接。协议匹配器和生命周期通知仍须快速返回。详见[事件时序](架构设计.md#s02-事件时序)。
 
 建连操作的底层失败通过 CommunicationException 返回，Error 区分环节，InnerException 保留原因。后台故障通过 Diagnostic 发布。逐个隔离普通订阅者同步异常并报告 Callback，继续后续订阅者。诊断订阅者异常不递归上报。异步回调返回后的异常由订阅者处理。
 

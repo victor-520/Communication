@@ -79,6 +79,16 @@ internal sealed class MessageRouter
 
     #region Prop
     /// <summary>
+    /// 读取循环在投递前检查是否需要通知，避免纯收件箱模式占用分发资源
+    /// </summary>
+    internal Func<bool>? HasDataSubscribers { private get; set; }
+
+    /// <summary>
+    /// 本连接独占的数据事件队列，空值沿用同步调用
+    /// </summary>
+    internal DataEventDispatcher? Events { get; }
+
+    /// <summary>
     /// 当前会话的主动消息缓存
     /// </summary>
     internal ReceiveQueue Inbox { get; }
@@ -103,6 +113,8 @@ internal sealed class MessageRouter
         _options = options;
         _traffic = traffic;
         _heartbeat = heartbeat;
+        if (options.DataEvents is { } settings)
+            Events = new DataEventDispatcher(settings, traffic);
         Inbox = new ReceiveQueue(options, traffic);
     }
     #endregion
@@ -274,6 +286,7 @@ internal sealed class MessageRouter
             if (_closed)
                 return;
             _closed = true;
+            Events?.Close();
             foreach (var entry in _pending.Values)
                 entry.Result.TrySetCanceled();
             _probe?.Result.TrySetCanceled();
@@ -362,7 +375,10 @@ internal sealed class MessageRouter
         if (_stop.IsCancellationRequested)
             return;
         Inbox.Publish(frame);
-        dispatch(frame);
+        if (Events == null)
+            dispatch(frame);
+        else if (HasDataSubscribers?.Invoke() != false)
+            Events.Post(frame, dispatch);
     }
     #endregion
 

@@ -9,6 +9,26 @@ public sealed class SocketStatistics
 {
     #region Prop
     /// <summary>
+    /// 因容量限制而拒绝的数据事件帧数
+    /// </summary>
+    public long RejectedDataEvents { get; internal init; }
+
+    /// <summary>
+    /// 连接关闭时清除的待通知帧数
+    /// </summary>
+    public long DiscardedDataEvents { get; internal init; }
+
+    /// <summary>
+    /// 当前等待通知的帧数，不含执行中的回调
+    /// </summary>
+    public long PendingDataEvents { get; internal init; }
+
+    /// <summary>
+    /// 尚未退出的数据分发线程数，包含旧连接仍在执行的回调
+    /// </summary>
+    public long DataEventWorkers { get; internal init; }
+
+    /// <summary>
     /// 等待发送的消息数，含候位区，不含写入中的消息
     /// </summary>
     public long SendQueueLength { get; internal init; }
